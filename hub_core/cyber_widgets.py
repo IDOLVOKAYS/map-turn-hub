@@ -1,0 +1,873 @@
+"""Custom neon cyberpunk PySide6 widgets, vector icons, and DPI-aware ScreenSnipper."""
+from __future__ import annotations
+
+import math
+from typing import Callable, Optional
+
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QPushButton,
+    QWidget,
+)
+
+
+def _new_icon_pixmap(size: int = 24) -> tuple[QPixmap, QPainter]:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    return pm, p
+
+
+def make_turn_icon(turn_id: str, color: str = "#ffffff", size: int = 22) -> QIcon:
+    """Draw crisp anti-aliased vector icons for each turn."""
+    pm, p = _new_icon_pixmap(size)
+    c = QColor(color)
+    s = float(size)
+
+    if turn_id == "audition":
+        pen = QPen(c, s * 0.095, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(c)
+        p.drawEllipse(QRectF(s * 0.16, s * 0.64, s * 0.24, s * 0.20))
+        p.drawEllipse(QRectF(s * 0.56, s * 0.56, s * 0.24, s * 0.20))
+        p.drawLine(QPointF(s * 0.38, s * 0.72), QPointF(s * 0.38, s * 0.22))
+        p.drawLine(QPointF(s * 0.78, s * 0.64), QPointF(s * 0.78, s * 0.14))
+        beam = QPolygonF([
+            QPointF(s * 0.38, s * 0.22),
+            QPointF(s * 0.78, s * 0.14),
+            QPointF(s * 0.78, s * 0.27),
+            QPointF(s * 0.38, s * 0.35),
+        ])
+        p.drawPolygon(beam)
+
+    elif turn_id == "vat_sua_bo":
+        pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(s * 0.35, s * 0.11, s * 0.30, s * 0.12), s * 0.04, s * 0.04)
+        path = QPainterPath()
+        path.moveTo(s * 0.38, s * 0.23)
+        path.lineTo(s * 0.38, s * 0.34)
+        path.lineTo(s * 0.24, s * 0.48)
+        path.lineTo(s * 0.24, s * 0.84)
+        path.quadTo(s * 0.24, s * 0.90, s * 0.31, s * 0.90)
+        path.lineTo(s * 0.69, s * 0.90)
+        path.quadTo(s * 0.76, s * 0.90, s * 0.76, s * 0.84)
+        path.lineTo(s * 0.76, s * 0.48)
+        path.lineTo(s * 0.62, s * 0.34)
+        path.lineTo(s * 0.62, s * 0.23)
+        p.drawPath(path)
+        fill = QColor(c)
+        fill.setAlpha(140)
+        p.setBrush(fill)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(s * 0.29, s * 0.58, s * 0.42, s * 0.26), s * 0.04, s * 0.04)
+
+    elif turn_id == "cau_ca":
+        pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        fish = QPainterPath()
+        fish.moveTo(s * 0.14, s * 0.56)
+        fish.quadTo(s * 0.44, s * 0.22, s * 0.74, s * 0.52)
+        fish.lineTo(s * 0.88, s * 0.36)
+        fish.lineTo(s * 0.88, s * 0.72)
+        fish.lineTo(s * 0.74, s * 0.56)
+        fish.quadTo(s * 0.44, s * 0.86, s * 0.14, s * 0.56)
+        p.drawPath(fish)
+        p.setBrush(c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(s * 0.31, s * 0.52), s * 0.055, s * 0.055)
+
+    elif turn_id == "dam_boc":
+        pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(s * 0.24, s * 0.16, s * 0.56, s * 0.50), s * 0.20, s * 0.20)
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.38, s * 0.20, s * 0.26), s * 0.08, s * 0.08)
+        p.drawRoundedRect(QRectF(s * 0.30, s * 0.68, s * 0.44, s * 0.18), s * 0.05, s * 0.05)
+
+    elif turn_id == "mo_rac":
+        pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(s * 0.18, s * 0.26), QPointF(s * 0.82, s * 0.26))
+        p.drawRoundedRect(QRectF(s * 0.38, s * 0.14, s * 0.24, s * 0.12), s * 0.04, s * 0.04)
+        body = QPolygonF([
+            QPointF(s * 0.24, s * 0.26),
+            QPointF(s * 0.30, s * 0.86),
+            QPointF(s * 0.70, s * 0.86),
+            QPointF(s * 0.76, s * 0.26),
+        ])
+        p.drawPolygon(body)
+        p.drawLine(QPointF(s * 0.42, s * 0.42), QPointF(s * 0.44, s * 0.72))
+        p.drawLine(QPointF(s * 0.58, s * 0.42), QPointF(s * 0.56, s * 0.72))
+
+    p.end()
+    return QIcon(pm)
+
+
+def make_ui_pixmap(kind: str, color: str = "#ffffff", size: int = 20) -> QPixmap:
+    """Draw small crisp UI icons (gear, bolt, target, crown, info, list, trash, doc, app)."""
+    pm, p = _new_icon_pixmap(size)
+    c = QColor(color)
+    s = float(size)
+
+    if kind == "bolt":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        poly = QPolygonF([
+            QPointF(s * 0.58, s * 0.08),
+            QPointF(s * 0.22, s * 0.54),
+            QPointF(s * 0.49, s * 0.54),
+            QPointF(s * 0.40, s * 0.92),
+            QPointF(s * 0.78, s * 0.44),
+            QPointF(s * 0.51, s * 0.44),
+        ])
+        p.drawPolygon(poly)
+
+    elif kind == "target":
+        pen = QPen(c, s * 0.095, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(s * 0.14, s * 0.14, s * 0.72, s * 0.72))
+        p.setBrush(c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(s * 0.39, s * 0.39, s * 0.22, s * 0.22))
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.50, s * 0.06), QPointF(s * 0.50, s * 0.22))
+        p.drawLine(QPointF(s * 0.50, s * 0.78), QPointF(s * 0.50, s * 0.94))
+        p.drawLine(QPointF(s * 0.06, s * 0.50), QPointF(s * 0.22, s * 0.50))
+        p.drawLine(QPointF(s * 0.78, s * 0.50), QPointF(s * 0.94, s * 0.50))
+
+    elif kind == "gear":
+        pen = QPen(c, s * 0.10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(s * 0.30, s * 0.30, s * 0.40, s * 0.40))
+        for i in range(8):
+            ang = i * math.pi / 4.0
+            x1 = s * 0.5 + math.cos(ang) * s * 0.29
+            y1 = s * 0.5 + math.sin(ang) * s * 0.29
+            x2 = s * 0.5 + math.cos(ang) * s * 0.42
+            y2 = s * 0.5 + math.sin(ang) * s * 0.42
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    elif kind == "crown":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        poly = QPolygonF([
+            QPointF(s * 0.12, s * 0.78),
+            QPointF(s * 0.12, s * 0.32),
+            QPointF(s * 0.34, s * 0.52),
+            QPointF(s * 0.50, s * 0.22),
+            QPointF(s * 0.66, s * 0.52),
+            QPointF(s * 0.88, s * 0.32),
+            QPointF(s * 0.88, s * 0.78),
+        ])
+        p.drawPolygon(poly)
+
+    elif kind == "info":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        p.drawEllipse(QRectF(s * 0.10, s * 0.10, s * 0.80, s * 0.80))
+        p.setPen(QPen(QColor("#0d1020"), s * 0.11, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPoint(QPointF(s * 0.50, s * 0.32))
+        p.drawLine(QPointF(s * 0.50, s * 0.47), QPointF(s * 0.50, s * 0.71))
+
+    elif kind == "list":
+        pen = QPen(c, s * 0.095, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        for y in (0.26, 0.50, 0.74):
+            p.drawLine(QPointF(s * 0.16, s * y), QPointF(s * 0.24, s * y))
+            p.drawLine(QPointF(s * 0.36, s * y), QPointF(s * 0.84, s * y))
+
+    elif kind == "trash":
+        pen = QPen(c, s * 0.09, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.20, s * 0.28), QPointF(s * 0.80, s * 0.28))
+        p.drawRect(QRectF(s * 0.38, s * 0.15, s * 0.24, s * 0.13))
+        p.drawRect(QRectF(s * 0.27, s * 0.28, s * 0.46, s * 0.56))
+
+    elif kind == "doc":
+        pen = QPen(c, s * 0.09, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawRoundedRect(QRectF(s * 0.20, s * 0.12, s * 0.60, s * 0.76), s * 0.08, s * 0.08)
+        p.drawLine(QPointF(s * 0.34, s * 0.38), QPointF(s * 0.66, s * 0.38))
+        p.drawLine(QPointF(s * 0.34, s * 0.54), QPointF(s * 0.66, s * 0.54))
+        p.drawLine(QPointF(s * 0.34, s * 0.70), QPointF(s * 0.54, s * 0.70))
+
+    elif kind == "app":
+        grad = QLinearGradient(0, 0, s, s)
+        grad.setColorAt(0.0, QColor("#38bdf8"))
+        grad.setColorAt(1.0, QColor("#8b5cf6"))
+        p.setPen(QPen(QBrush(grad), s * 0.13, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QColor("#111428"))
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.14, s * 0.72, s * 0.72), s * 0.18, s * 0.18)
+
+    p.end()
+    return pm
+
+
+class NeonMLogoWidget(QWidget):
+    """Glowing 3D cyber 'M' monogram with responsive scale support."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._scale = 1.0
+        self.set_ui_scale(1.0)
+
+    def set_ui_scale(self, scale: float) -> None:
+        self._scale = scale
+        self.setFixedSize(max(50, int(round(90 * scale))), max(30, int(round(52 * scale))))
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        sc = self._scale
+
+        glow = QRadialGradient(w * 0.5, h * 0.52, w * 0.52)
+        glow.setColorAt(0.0, QColor(124, 58, 237, 115))
+        glow.setColorAt(0.55, QColor(56, 189, 248, 45))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(glow)
+        p.drawEllipse(QRectF(2, 1, w - 4, h - 2))
+
+        path = QPainterPath()
+        path.moveTo(w * 0.14, h * 0.86)
+        path.lineTo(w * 0.31, h * 0.18)
+        path.lineTo(w * 0.50, h * 0.58)
+        path.lineTo(w * 0.69, h * 0.18)
+        path.lineTo(w * 0.86, h * 0.86)
+
+        grad_outer = QLinearGradient(w * 0.14, 0, w * 0.86, h)
+        grad_outer.setColorAt(0.0, QColor(139, 92, 246, 130))
+        grad_outer.setColorAt(0.5, QColor(56, 189, 248, 160))
+        grad_outer.setColorAt(1.0, QColor(192, 38, 211, 130))
+        p.setPen(QPen(QBrush(grad_outer), max(5.0, 10.5 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+        grad_core = QLinearGradient(w * 0.14, h * 0.18, w * 0.86, h * 0.86)
+        grad_core.setColorAt(0.0, QColor("#a855f7"))
+        grad_core.setColorAt(0.45, QColor("#e0f2fe"))
+        grad_core.setColorAt(0.65, QColor("#38bdf8"))
+        grad_core.setColorAt(1.0, QColor("#c084fc"))
+        p.setPen(QPen(QBrush(grad_core), max(2.8, 5.0 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(path)
+
+        highlight = QPainterPath()
+        highlight.moveTo(w * 0.24, h * 0.50)
+        highlight.lineTo(w * 0.31, h * 0.18)
+        highlight.lineTo(w * 0.50, h * 0.58)
+        highlight.lineTo(w * 0.69, h * 0.18)
+        highlight.lineTo(w * 0.76, h * 0.50)
+        p.setPen(QPen(QColor(255, 255, 255, 195), max(1.0, 1.7 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(highlight)
+        p.end()
+
+
+class NeonToggleSwitch(QWidget):
+    """Smooth animated purple-cyan glowing toggle switch with scale support."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, checked: bool = True, parent=None):
+        super().__init__(parent)
+        self._scale = 1.0
+        self.setFixedSize(44, 23)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._checked = checked
+        self._pos = 1.0 if checked else 0.0
+        self._anim = QPropertyAnimation(self, b"thumbPos", self)
+        self._anim.setDuration(170)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def set_ui_scale(self, scale: float) -> None:
+        self._scale = scale
+        self.setFixedSize(max(30, int(round(44 * scale))), max(16, int(round(23 * scale))))
+        self.update()
+
+    def get_thumb_pos(self) -> float:
+        return self._pos
+
+    def set_thumb_pos(self, val: float) -> None:
+        self._pos = val
+        self.update()
+
+    thumbPos = Property(float, get_thumb_pos, set_thumb_pos)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, state: bool, emit: bool = False) -> None:
+        if self._checked == state:
+            return
+        self._checked = state
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if state else 0.0)
+        self._anim.start()
+        if emit:
+            self.toggled.emit(state)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setChecked(not self._checked, emit=True)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = h / 2.0
+
+        if self._pos > 0.05:
+            grad = QLinearGradient(0, 0, w, 0)
+            grad.setColorAt(0.0, QColor("#6d28d9"))
+            grad.setColorAt(0.65, QColor("#8b5cf6"))
+            grad.setColorAt(1.0, QColor("#38bdf8"))
+            p.setBrush(grad)
+            p.setPen(QPen(QColor(196, 181, 253, 180), 1.0))
+        else:
+            p.setBrush(QColor("#1e2338"))
+            p.setPen(QPen(QColor("#394066"), 1.0))
+        p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), r - 1, r - 1)
+
+        margin = max(2.2, 3.2 * self._scale)
+        d = h - 2 * margin
+        x = margin + self._pos * (w - 2 * margin - d)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 245))
+        p.drawEllipse(QRectF(x, margin, d, d))
+        p.end()
+
+
+class CyberCheckBox(QCheckBox):
+    """Custom neon purple-cyan checkbox with crisp vector white checkmark & scale support."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._scale = 1.0
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(22)
+
+    def set_ui_scale(self, scale: float) -> None:
+        self._scale = scale
+        self.setMinimumHeight(max(18, int(round(22 * scale))))
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        sc = self._scale
+        box_sz = max(14.0, round(19.0 * sc))
+        y = (self.height() - box_sz) / 2.0
+        rect = QRectF(1.0, y, box_sz, box_sz)
+        rad = max(3.5, 5.0 * sc)
+
+        if self.isChecked():
+            grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            grad.setColorAt(0.0, QColor("#7c3aed"))
+            grad.setColorAt(0.6, QColor("#6366f1"))
+            grad.setColorAt(1.0, QColor("#38bdf8"))
+            p.setBrush(grad)
+            p.setPen(QPen(QColor("#c4b5fd"), 1.2))
+            p.drawRoundedRect(rect, rad, rad)
+            pen = QPen(
+                QColor("#ffffff"),
+                max(1.6, 2.2 * sc),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            p.setPen(pen)
+            p.drawLine(
+                QPointF(rect.left() + box_sz * 0.24, rect.top() + box_sz * 0.53),
+                QPointF(rect.left() + box_sz * 0.44, rect.top() + box_sz * 0.73),
+            )
+            p.drawLine(
+                QPointF(rect.left() + box_sz * 0.44, rect.top() + box_sz * 0.73),
+                QPointF(rect.left() + box_sz * 0.78, rect.top() + box_sz * 0.30),
+            )
+        else:
+            p.setBrush(QColor("#141832"))
+            p.setPen(QPen(QColor("#6366f1"), 1.3))
+            p.drawRoundedRect(rect, rad, rad)
+
+        font_pt = max(7.8, 9.5 * sc)
+        f = QFont("Segoe UI")
+        f.setPointSizeF(font_pt)
+        p.setFont(f)
+        p.setPen(QColor("#dbe4ff"))
+        gap = max(7.0, 10.5 * sc)
+        p.drawText(
+            QRectF(box_sz + gap, 0, self.width() - box_sz - gap - 2.0, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self.text(),
+        )
+        p.end()
+
+
+class CyberHeroButton(QPushButton):
+    """Full-width neon gradient CTA button with lightweight painted glow & diagonal sheen."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._scale = 1.0
+        self.setFixedHeight(52)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._running = False
+        self._hovered = False
+        self._pressed = False
+
+    def set_ui_scale(self, scale: float) -> None:
+        self._scale = scale
+        self.setFixedHeight(max(34, int(round(52 * scale))))
+        self.update()
+
+    def set_running(self, running: bool) -> None:
+        self._running = running
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._pressed = True
+        self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        sc = self._scale
+        rect = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
+        radius = max(8.0, 12.0 * sc)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
+        p.save()
+        p.setClipPath(clip)
+
+        grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
+        if self._running:
+            grad.setColorAt(0.0, QColor("#f43f5e" if self._hovered else "#e11d48"))
+            grad.setColorAt(0.55, QColor("#ef4444" if self._hovered else "#dc2626"))
+            grad.setColorAt(1.0, QColor("#fb7185" if self._hovered else "#be123c"))
+        else:
+            grad.setColorAt(0.0, QColor("#22d3ee" if self._hovered else "#06b6d4"))
+            grad.setColorAt(0.32, QColor("#38bdf8" if self._hovered else "#2563eb"))
+            grad.setColorAt(0.72, QColor("#8b5cf6" if self._hovered else "#6d28d9"))
+            grad.setColorAt(1.0, QColor("#d946ef" if self._hovered else "#a855f7"))
+        p.fillRect(rect, grad)
+
+        gloss = QLinearGradient(0, rect.top(), 0, rect.top() + rect.height() * 0.5)
+        gloss.setColorAt(0.0, QColor(255, 255, 255, 55 if self._hovered else 38))
+        gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.5), gloss)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 28))
+        for offset in (24 * sc, 40 * sc, 56 * sc):
+            rx = rect.right() - offset
+            stripe = QPolygonF([
+                QPointF(rx, rect.bottom()),
+                QPointF(rx + 9 * sc, rect.bottom()),
+                QPointF(rx + 23 * sc, rect.top()),
+                QPointF(rx + 14 * sc, rect.top()),
+            ])
+            p.drawPolygon(stripe)
+
+        if self._pressed:
+            p.fillRect(rect, QColor(0, 0, 0, 35))
+        p.restore()
+
+        border_grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
+        if self._running:
+            border_grad.setColorAt(0.0, QColor(254, 205, 211, 210))
+            border_grad.setColorAt(1.0, QColor(251, 113, 133, 210))
+        else:
+            border_grad.setColorAt(0.0, QColor(165, 243, 252, 230))
+            border_grad.setColorAt(0.5, QColor(196, 181, 253, 190))
+            border_grad.setColorAt(1.0, QColor(240, 171, 252, 225))
+        p.setPen(QPen(QBrush(border_grad), 1.3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(rect, radius, radius)
+
+        font = QFont("Segoe UI")
+        font.setPointSizeF(max(9.0, 12.8 * sc))
+        font.setWeight(QFont.Weight.Bold)
+        font.setItalic(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        txt = self.text()
+        txt_w = fm.horizontalAdvance(txt)
+        glyph_w = max(10.0, 15.0 * sc)
+        gap = max(7.0, 11.0 * sc)
+        total_w = glyph_w + gap + txt_w
+        start_x = (self.width() - total_w) / 2.0
+        cy = self.height() / 2.0
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        if self._running:
+            gs = max(9.0, 13.0 * sc)
+            p.drawRoundedRect(QRectF(start_x + 1, cy - gs / 2.0, gs, gs), 2.2, 2.2)
+        else:
+            gh = max(5.5, 8.0 * sc)
+            tri = QPolygonF([
+                QPointF(start_x + 1.5, cy - gh),
+                QPointF(start_x + 1.5, cy + gh),
+                QPointF(start_x + glyph_w, cy),
+            ])
+            p.drawPolygon(tri)
+
+        p.setPen(QColor("#ffffff"))
+        p.drawText(
+            QRectF(start_x + glyph_w + gap, 0, txt_w + 10, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            txt,
+        )
+        p.end()
+
+
+class CyberNavButton(QPushButton):
+    """Sidebar turn button with lightweight painted neon glow, running dot, & scale support."""
+
+    def __init__(self, turn_id: str, label: str, parent=None):
+        super().__init__(label, parent)
+        self.turn_id = turn_id
+        self._scale = 1.0
+        self._icon_sz = 20
+        self.setFixedHeight(46)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._selected = False
+        self._running = False
+        self._hovered = False
+
+        self._rebuild_icons()
+
+    def _rebuild_icons(self) -> None:
+        self._icon_white = make_turn_icon(self.turn_id, "#ffffff", self._icon_sz)
+        self._icon_muted = make_turn_icon(self.turn_id, "#c7d2fe", self._icon_sz)
+
+    def set_ui_scale(self, scale: float) -> None:
+        self._scale = scale
+        self._icon_sz = max(14, int(round(20 * scale)))
+        self.setFixedHeight(max(32, int(round(46 * scale))))
+        self._rebuild_icons()
+        self.update()
+
+    def set_state(self, selected: bool, running: bool) -> None:
+        self._selected = selected
+        self._running = running
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        sc = self._scale
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        radius = max(7.0, 11.0 * sc)
+
+        if self._running:
+            grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
+            grad.setColorAt(0.0, QColor("#be123c"))
+            grad.setColorAt(0.6, QColor("#e11d48"))
+            grad.setColorAt(1.0, QColor("#9f1239"))
+            p.setBrush(grad)
+            p.setPen(QPen(QColor("#fda4af"), 1.3))
+        elif self._selected:
+            grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
+            grad.setColorAt(0.0, QColor("#5b21b6"))
+            grad.setColorAt(0.5, QColor("#7c3aed"))
+            grad.setColorAt(1.0, QColor("#9333ea"))
+            p.setBrush(grad)
+            border_grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
+            border_grad.setColorAt(0.0, QColor("#a5f3fc"))
+            border_grad.setColorAt(0.5, QColor("#ddd6fe"))
+            border_grad.setColorAt(1.0, QColor("#e879f9"))
+            p.setPen(QPen(QBrush(border_grad), 1.4))
+        else:
+            bg = QColor(30, 35, 66, 225) if self._hovered else QColor(20, 24, 46, 200)
+            border = QColor(129, 140, 248, 125) if self._hovered else QColor(99, 102, 241, 48)
+            p.setBrush(bg)
+            p.setPen(QPen(border, 1.0))
+
+        p.drawRoundedRect(rect, radius, radius)
+
+        pad_x = max(10, int(round(15 * sc)))
+        icon = self._icon_white if (self._selected or self._running) else self._icon_muted
+        pm = icon.pixmap(QSize(self._icon_sz, self._icon_sz))
+        p.drawPixmap(pad_x, int((self.height() - self._icon_sz) / 2), pm)
+
+        font = QFont("Segoe UI")
+        font.setPointSizeF(max(8.0, 9.8 * sc))
+        font.setWeight(QFont.Weight.Bold if (self._selected or self._running) else QFont.Weight.DemiBold)
+        p.setFont(font)
+        p.setPen(QColor("#ffffff") if (self._selected or self._running) else QColor("#d5dcf2"))
+        txt_x = pad_x + self._icon_sz + max(8, int(round(11 * sc)))
+        p.drawText(
+            QRectF(txt_x, 0, self.width() - txt_x - 16, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self.text(),
+        )
+
+        if self._running:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#4ade80"))
+            dot_r = max(3.2, 4.2 * sc)
+            p.drawEllipse(QPointF(self.width() - max(11, 15 * sc), self.height() / 2.0), dot_r, dot_r)
+        p.end()
+
+
+class CyberRootFrame(QWidget):
+    """Frameless dark cosmic-neon background with cached QPixmap for ultra-fast <0.2ms repaints."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._bg_cache: Optional[QPixmap] = None
+        self._bg_key: tuple[int, int, float] = (0, 0, 0.0)
+
+    def _ensure_bg_cache(self) -> QPixmap:
+        w, h = self.width(), self.height()
+        dpr = float(self.devicePixelRatioF())
+        key = (w, h, dpr)
+        if self._bg_cache is not None and self._bg_key == key:
+            return self._bg_cache
+
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        fw, fh = float(w), float(h)
+        rect = QRectF(0.0, 0.0, fw, fh)
+
+        base = QLinearGradient(0, 0, fw, fh)
+        base.setColorAt(0.0, QColor("#0d0c1d"))
+        base.setColorAt(0.5, QColor("#090b16"))
+        base.setColorAt(1.0, QColor("#0a0c1c"))
+        p.fillRect(rect, base)
+
+        g1 = QRadialGradient(fw * 0.08, fh * 0.14, fw * 0.36)
+        g1.setColorAt(0.0, QColor(124, 58, 237, 78))
+        g1.setColorAt(0.5, QColor(88, 28, 135, 28))
+        g1.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(rect, g1)
+
+        g2 = QRadialGradient(fw * 0.10, fh * 0.88, fw * 0.30)
+        g2.setColorAt(0.0, QColor(59, 130, 246, 58))
+        g2.setColorAt(0.55, QColor(99, 102, 241, 22))
+        g2.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(rect, g2)
+
+        g3 = QRadialGradient(fw * 0.88, fh * 0.65, fw * 0.35)
+        g3.setColorAt(0.0, QColor(56, 189, 248, 48))
+        g3.setColorAt(0.5, QColor(124, 58, 237, 24))
+        g3.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(rect, g3)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(139, 92, 246, 20))
+        p.drawPolygon(QPolygonF([
+            QPointF(0, fh * 0.03), QPointF(fw * 0.07, 0), QPointF(fw * 0.11, 0), QPointF(0, fh * 0.15)
+        ]))
+        p.setBrush(QColor(56, 189, 248, 14))
+        p.drawPolygon(QPolygonF([
+            QPointF(0, fh * 0.84), QPointF(fw * 0.21, fh * 0.70), QPointF(fw * 0.25, fh * 0.70), QPointF(0, fh * 0.90)
+        ]))
+
+        bgrad = QLinearGradient(0, 0, fw, fh)
+        bgrad.setColorAt(0.0, QColor(139, 92, 246, 195))
+        bgrad.setColorAt(0.5, QColor(56, 189, 248, 145))
+        bgrad.setColorAt(1.0, QColor(168, 85, 247, 195))
+        p.setPen(QPen(QBrush(bgrad), 1.6))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(0.8, 0.8, fw - 1.6, fh - 1.6), 8, 8)
+        p.end()
+
+        self._bg_cache = pm
+        self._bg_key = key
+        return pm
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        pm = self._ensure_bg_cache()
+        r = event.rect()
+        dpr = pm.devicePixelRatio()
+        src = QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr)
+        p.drawPixmap(QRectF(r), pm, src)
+        p.end()
+
+
+class ScreenSnipper(QWidget):
+    """DPI-aware fullscreen transparent overlay over a target MSS monitor to drag-select a region."""
+
+    def __init__(
+        self,
+        title_text: str,
+        monitor: dict,
+        on_done: Callable[[dict], None],
+        on_cancel: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(None)
+        self.title_text = title_text
+        self.monitor = monitor
+        self.on_done = on_done
+        self.on_cancel = on_cancel
+
+        self._dragging = False
+        self._start = QPoint()
+        self._end = QPoint()
+
+        target_geom = QRect(monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+        self._dpr = 1.0
+        for scr in QGuiApplication.screens():
+            g = scr.geometry()
+            dpr = scr.devicePixelRatio()
+            phys_w = int(round(g.width() * dpr))
+            phys_h = int(round(g.height() * dpr))
+            if abs(g.x() - monitor["left"]) <= 4 and abs(g.y() - monitor["top"]) <= 4:
+                target_geom = g
+                self._dpr = dpr
+                break
+            if phys_w == monitor["width"] and phys_h == monitor["height"] and g.x() == monitor["left"]:
+                target_geom = g
+                self._dpr = dpr
+                break
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.CrosshairCursor)
+        self.setGeometry(target_geom)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            if self.on_cancel:
+                self.on_cancel()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start = event.position().toPoint()
+            self._end = self._start
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._end = event.position().toPoint()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self._end = event.position().toPoint()
+            rect = QRect(self._start, self._end).normalized()
+            self.close()
+
+            phys_x = self.monitor["left"] + int(round(rect.x() * self._dpr))
+            phys_y = self.monitor["top"] + int(round(rect.y() * self._dpr))
+            phys_w = int(round(rect.width() * self._dpr))
+            phys_h = int(round(rect.height() * self._dpr))
+
+            if phys_w >= 10 and phys_h >= 10:
+                self.on_done({"left": phys_x, "top": phys_y, "width": phys_w, "height": phys_h})
+            elif self.on_cancel:
+                self.on_cancel()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor(6, 8, 18, 120))
+
+        hint = f"{self.title_text}  (Kéo chuột để chọn, nhấn ESC để hủy)"
+        font = QFont("Segoe UI", 13, QFont.Weight.Bold)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(hint) + 36
+        pill = QRectF((self.width() - tw) / 2.0, 24, tw, 40)
+        p.setBrush(QColor(14, 17, 34, 225))
+        p.setPen(QPen(QColor("#38bdf8"), 1.5))
+        p.drawRoundedRect(pill, 10, 10)
+        p.setPen(QColor("#4ade80"))
+        p.drawText(pill, Qt.AlignmentFlag.AlignCenter, hint)
+
+        if self._dragging:
+            sel = QRect(self._start, self._end).normalized()
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            p.fillRect(sel, Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            p.setPen(QPen(QColor("#00ff88"), 2))
+            p.setBrush(QColor(0, 255, 136, 25))
+            p.drawRect(sel)
+
+            pw = int(round(sel.width() * self._dpr))
+            ph = int(round(sel.height() * self._dpr))
+            dim_txt = f"{pw} × {ph} px"
+            p.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+            p.setPen(QColor("#00ff88"))
+            p.drawText(sel.x(), max(78, sel.y() - 6), dim_txt)
+        p.end()

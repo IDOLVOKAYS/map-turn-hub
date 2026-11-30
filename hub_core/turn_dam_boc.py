@@ -1,0 +1,339 @@
+"""Tool Tập Đấm Bốc (Bao Đấm) turn worker (ported & hardened from dam_bot/dambot.py)."""
+from __future__ import annotations
+
+import ctypes
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+import pydirectinput
+
+from .win32_utils import (
+    BaseTurnWorker,
+    create_mss,
+    find_fivem_window,
+    force_activate_window,
+    get_game_rect,
+    grab_bgr,
+    is_admin,
+    user32,
+)
+
+pydirectinput.FAILSAFE = False
+pydirectinput.PAUSE = 0.0
+
+SCAN = {"q": 0x10, "d": 0x20}
+
+PUL = ctypes.POINTER(ctypes.c_ulong)
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", PUL),
+    ]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", PUL),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+def _send(inp: INPUT) -> int:
+    return int(user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp)))
+
+
+def key_tap(key: str, hold: float = 0.025, hwnd: Optional[int] = None) -> bool:
+    if hwnd and user32.GetForegroundWindow() != hwnd:
+        force_activate_window(hwnd, wait_sec=0.02)
+    sc = SCAN[key]
+    down = INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, sc, 0x0008, 0, None)))
+    up = INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, sc, 0x0008 | 0x0002, 0, None)))
+    sent_d = _send(down)
+    time.sleep(hold)
+    sent_u = _send(up)
+    if sent_d == 0 or sent_u == 0:
+        # Fallback to pydirectinput if raw SendInput returned 0
+        try:
+            pydirectinput.keyDown(key, _pause=False)
+            time.sleep(hold)
+            pydirectinput.keyUp(key, _pause=False)
+        except Exception:
+            pass
+        return False
+    return True
+
+
+def _mouse(flags: int, dx: int = 0, dy: int = 0) -> int:
+    return _send(INPUT(type=0, u=_INPUTUNION(mi=MOUSEINPUT(dx, dy, 0, flags, 0, None))))
+
+
+def _move_abs(x: int, y: int) -> None:
+    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+    ax = int((x - vx) * 65535 / max(1, vw - 1))
+    ay = int((y - vy) * 65535 / max(1, vh - 1))
+    _mouse(0x0001 | 0x8000 | 0x4000, ax, ay)
+
+
+def mouse_click(x: int, y: int, hwnd: Optional[int] = None) -> bool:
+    if hwnd and user32.GetForegroundWindow() != hwnd:
+        force_activate_window(hwnd, wait_sec=0.04)
+    _move_abs(x - 3, y)
+    time.sleep(0.04)
+    _move_abs(x, y)
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.06)
+    s1 = _mouse(0x0002)
+    time.sleep(0.06)
+    s2 = _mouse(0x0004)
+    return s1 > 0 and s2 > 0
+
+
+def pink_mask(bgr: np.ndarray) -> np.ndarray:
+    """Nhận diện nút UI sáng (hỗ trợ cả giao diện Xanh Mint mới #90E0AE lẫn Hồng tím cũ #FF66FF)."""
+    b = bgr[..., 0].astype(np.int16)
+    g = bgr[..., 1].astype(np.int16)
+    r = bgr[..., 2].astype(np.int16)
+    pink = (r > 170) & (b > 170) & (np.abs(r - b) < 45) & (r - g > 60)
+    mint = (g > 155) & (g - r > 28) & (b > 100) & (g - b >= 5) & (g - b <= 95)
+    return pink | mint
+
+
+def bar_mask(bgr: np.ndarray) -> np.ndarray:
+    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (hỗ trợ cả Xanh Mint lẫn Hồng tím)."""
+    b = bgr[..., 0].astype(np.int16)
+    g = bgr[..., 1].astype(np.int16)
+    r = bgr[..., 2].astype(np.int16)
+    pink_bar = (r > 150) & (b > 150) & (np.abs(r - b) < 60) & (r - g > 35)
+    mint_bar = (g > 135) & (g - r > 20) & (b > 85) & (g >= b) & (g - b <= 110)
+    m = (pink_bar | mint_bar).astype(np.uint8)
+    return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, 15), np.uint8))
+
+
+def analyze_panel(bgr: np.ndarray, min_h: int):
+    m = pink_mask(bgr).astype(np.uint8)
+    _, _, st, _ = cv2.connectedComponentsWithStats(m)
+    big, thin = [], []
+    for x, y, w, h, area in st[1:]:
+        if h >= min_h and area >= 0.6 * w * h:
+            big.append((x, y, w, h, w / h))
+    _, _, st2, _ = cv2.connectedComponentsWithStats(bar_mask(bgr))
+    for x, y, w, h, area in st2[1:]:
+        if h <= max(4, min_h // 6) and w >= min_h * 3:
+            thin.append((x, y, w, h))
+
+    for x, y, w, h, asp in big:
+        if asp >= 6.0:
+            return ("start", (int(x + w // 2), int(y + h // 2)))
+    for x, y, w, h, asp in big:
+        if 3.4 <= asp < 6.0:
+            return ("continue", (int(x + w // 2), int(y + h // 2)))
+    for x, y, w, h, asp in big:
+        if 1.8 <= asp < 3.4:
+            bars = [t for t in thin if t[1] < y and y - t[1] < h * 2.5 and t[2] > w * 1.5]
+            if not bars:
+                continue
+            bx, _, bw, _ = max(bars, key=lambda t: t[2])
+            center = bx + bw / 2
+            key = "q" if (x + w / 2) < center else "d"
+            return ("play", key, (int(bx), int(y), int(bx + bw), int(y + h)))
+    return ("none",)
+
+
+def lit_side(bgr_row: np.ndarray):
+    m = pink_mask(bgr_row)
+    half = m.shape[1] // 2
+    lq = m[:, :half].mean()
+    ld = m[:, half:].mean()
+    if lq > 0.35 and lq > ld:
+        return "q"
+    if ld > 0.35 and ld > lq:
+        return "d"
+    return None
+
+
+class DamBocTurnWorker(BaseTurnWorker):
+    def __init__(
+        self,
+        on_log: Callable[[str], None],
+        on_status: Callable[[str, str, str], None],
+    ):
+        super().__init__(on_log, on_status)
+        self.debug_request = threading.Event()
+        self.hits = 0
+        self.rounds = 0
+        self.debug_dir = Path(__file__).resolve().parent.parent / "dam_bot"
+
+    def request_debug_capture(self) -> None:
+        self.debug_request.set()
+
+    def _run(self) -> None:
+        # Chờ ngắn 80ms nếu người dùng vừa bấm nút BẬT trên giao diện Hub để trả focus sạch về FiveM
+        self.stop_event.wait(0.08)
+        if self.stop_event.is_set():
+            return
+
+        hwnd, title = find_fivem_window()
+        admin_ok = is_admin()
+        rect = get_game_rect(hwnd)
+        if hwnd:
+            self.on_log(f"[Đấm Bốc] Kết nối FiveM: {title} | Vùng: {rect} | Admin: {'CÓ' if admin_ok else 'KHÔNG'}")
+            force_activate_window(hwnd, wait_sec=0.05)
+        else:
+            self.on_log(f"[Đấm Bốc] Chưa thấy cửa sổ FiveM -> quét toàn màn hình: {rect} | Admin: {'CÓ' if admin_ok else 'KHÔNG'}")
+        if not admin_ok:
+            self.on_log("[!] Cảnh báo: Chưa chạy quyền Admin, FiveM có thể chặn phím/chuột!")
+
+        self.on_status("Đang quét bảng Bao Đấm...", "#2ecc71", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
+
+        row_box = None
+        last_press = {"q": 0.0, "d": 0.0}
+        pressed_waiting = None
+        last_lit_time = 0.0
+        last_full_scan = 0.0
+        last_status = 0.0
+        warned_send_fail = False
+
+        with create_mss() as sct:
+            while not self.stop_event.is_set():
+                if not hwnd or not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+                    new_hwnd, new_title = find_fivem_window()
+                    if new_hwnd and new_hwnd != hwnd:
+                        hwnd = new_hwnd
+                        self.on_log(f"[Đấm Bốc] Đã tìm lại cửa sổ FiveM: {new_title} | Vùng: {get_game_rect(hwnd)}")
+
+                gx, gy, gw, gh = get_game_rect(hwnd)
+                area = {"left": gx, "top": gy, "width": gw, "height": gh}
+                min_h = max(14, int(min(gh, 1440) * 0.025))
+
+                if self.debug_request.is_set():
+                    self.debug_request.clear()
+                    img = grab_bgr(sct, area)
+                    if img is not None:
+                        os.makedirs(self.debug_dir, exist_ok=True)
+                        out_path = self.debug_dir / "dambot_debug.png"
+                        cv2.imwrite(str(out_path), img)
+                        pink_px = int(pink_mask(img).sum())
+                        self.on_log(
+                            f"[DEBUG] Đã lưu dam_bot/{out_path.name} ({img.shape[1]}x{img.shape[0]}, điểm hồng={pink_px})"
+                        )
+
+                now = time.time()
+
+                # Quét nhanh hàng nút Q/D (mỗi ~1ms)
+                if row_box is not None and now - last_lit_time < 0.9:
+                    x1, y1, x2, y2 = row_box
+                    pad = max(2, (y2 - y1) // 5)
+                    reg = {
+                        "left": gx + x1,
+                        "top": gy + y1 + pad,
+                        "width": x2 - x1,
+                        "height": max(2, (y2 - y1) - 2 * pad),
+                    }
+                    img = grab_bgr(sct, reg)
+                    side = lit_side(img) if img is not None else None
+
+                    if side is None:
+                        pressed_waiting = None
+                    else:
+                        last_lit_time = now
+                        if side != pressed_waiting or now - last_press[side] > 0.3:
+                            ok_send = key_tap(side, hwnd=hwnd)
+                            if not ok_send and not warned_send_fail:
+                                warned_send_fail = True
+                                self.on_log("[!] Windows chặn SendInput -> hãy chạy run_hub.bat bằng quyền Admin!")
+                            last_press[side] = time.time()
+                            pressed_waiting = side
+                            self.hits += 1
+                            self.on_status(
+                                f"Đang đấm: Bấm {side.upper()}!",
+                                "#f1c40f",
+                                f"Số cú đấm: {self.hits}  |  Hiệp xong: {self.rounds}",
+                            )
+                    time.sleep(0.001)
+                    continue
+
+                # Quét toàn màn hình game (12.5 FPS khi chờ nút Bắt đầu / Tập tiếp để nhẹ CPU)
+                if now - last_full_scan < 0.08:
+                    time.sleep(0.008)
+                    continue
+                last_full_scan = now
+                bgr = grab_bgr(sct, area)
+                if bgr is None:
+                    if now - last_status > 2:
+                        last_status = now
+                        self.on_log("[!] Không chụp được màn hình (chuyển game sang Borderless/Windowed).")
+                    continue
+                res = analyze_panel(bgr, min_h)
+
+                if now - last_status > 1.5 and res[0] == "none":
+                    last_status = now
+                    pink_px = int(pink_mask(bgr).sum())
+                    bright = int(bgr.mean())
+                    warn = " (ẢNH ĐEN: chọn Borderless!)" if bright < 5 else ""
+                    self.on_status(
+                        f"Đang tìm nút Bao Đấm...{warn}",
+                        "#2ecc71",
+                        f"Điểm nút UI: {pink_px} | Đấm: {self.hits} | Hiệp: {self.rounds}",
+                    )
+
+                if res[0] == "start":
+                    cx, cy = res[1]
+                    self.on_log(f"[BẮT ĐẦU] Click nút Bắt đầu tại ({gx + cx}, {gy + cy})")
+                    self.on_status("Click nút Bắt đầu...", "#3498db", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
+                    ok_click = mouse_click(gx + cx, gy + cy, hwnd=hwnd)
+                    if not ok_click and not warned_send_fail:
+                        warned_send_fail = True
+                        self.on_log("[!] Windows chặn click chuột -> hãy chạy tool bằng quyền Admin!")
+                    last_lit_time = time.time()
+                    self.stop_event.wait(0.6)
+                elif res[0] == "continue":
+                    self.rounds += 1
+                    cx, cy = res[1]
+                    self.on_log(f"[HẾT HIỆP {self.rounds}] Click Tập tiếp tại ({gx + cx}, {gy + cy})")
+                    self.on_status(f"Hết hiệp {self.rounds} -> Tập tiếp!", "#3498db", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
+                    mouse_click(gx + cx, gy + cy, hwnd=hwnd)
+                    pressed_waiting = None
+                    last_lit_time = time.time()
+                    self.stop_event.wait(0.6)
+                elif res[0] == "play":
+                    key, box = res[1], res[2]
+                    if row_box is None:
+                        self.on_log(f"[OK] Đã tìm thấy hàng nút Q/D: {box}")
+                    row_box = box
+                    last_lit_time = time.time()
+                    if pressed_waiting != key:
+                        key_tap(key, hwnd=hwnd)
+                        last_press[key] = time.time()
+                        pressed_waiting = key
+                        self.hits += 1
+                        self.on_status(
+                            f"Đang đấm: Bấm {key.upper()}!",
+                            "#f1c40f",
+                            f"Số cú đấm: {self.hits}  |  Hiệp xong: {self.rounds}",
+                        )
+                else:
+                    if row_box is not None:
+                        last_lit_time = time.time() - 0.5
