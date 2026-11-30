@@ -1,0 +1,16 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Debug captures & crash logs
+*_debug.png
+debug_output/
+hub_crash.log
+push_github.bat
+
+# Virtual environments / IDE
+.venv/
+venv/
+.vscode/
+.idea/

@@ -1,0 +1,2209 @@
+"""
+========================================================================
+  MAP TURN HUB - GOM TẤT CẢ 5 TURN VỀ 1 GIAO DIỆN CYBERPUNK NEON (F3)
+========================================================================
+- Chọn turn ở cột trái -> Ấn F3 để BẬT / TẮT turn đang chọn.
+- Hỗ trợ thu phóng thông minh (nút - / + trên thanh tiêu đề, Ctrl+Cuộn chuột,
+  hoặc kéo viền/góc cửa sổ để tự động canh chỉnh lại toàn bộ giao diện).
+"""
+from __future__ import annotations
+
+import ctypes
+import html
+import json
+import os
+import queue
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+# Lưu ý: Qt6 tự động bật DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 khi khởi tạo QApplication
+# (không gọi SetProcessDpiAwareness trước đó để tránh xung đột Access Denied của Qt).
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from hub_core.cyber_widgets import (
+    CyberCheckBox,
+    CyberHeroButton,
+    CyberNavButton,
+    CyberRootFrame,
+    NeonMLogoWidget,
+    NeonToggleSwitch,
+    ScreenSnipper,
+    make_turn_icon,
+    make_ui_pixmap,
+)
+from hub_core.turn_audition import AuditionTurnWorker
+from hub_core.turn_cau_ca import CauCaTurnWorker
+from hub_core.turn_dam_boc import DamBocTurnWorker
+from hub_core.turn_mo_rac import MoRacTurnWorker
+from hub_core.turn_vat_sua_bo import (
+    TEMPLATE_PATH,
+    VatSuaBoTurnWorker,
+    list_monitors,
+    load_config,
+    save_config,
+)
+from hub_core.win32_utils import (
+    VK_END,
+    VK_F3,
+    VK_F4,
+    VK_F9,
+    VK_OEM_4,
+    VK_OEM_6,
+    create_mss,
+    is_admin,
+    user32,
+)
+
+HUB_SETTINGS_PATH = Path(__file__).resolve().parent / "hub_settings.json"
+BASE_W = 980
+BASE_H = 815
+MIN_SCALE = 0.62
+MAX_SCALE = 1.20
+DEFAULT_SCALE = 0.80
+ZOOM_PRESETS = [0.65, 0.80, 1.00]
+
+
+def load_hub_settings() -> dict:
+    if HUB_SETTINGS_PATH.exists():
+        try:
+            with open(HUB_SETTINGS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"ui_scale": DEFAULT_SCALE}
+
+
+def save_hub_settings(data: dict) -> None:
+    try:
+        with open(HUB_SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+TURN_META = [
+    {
+        "id": "audition",
+        "nav_label": "Audition V3",
+        "title_main": "AUTO AUDITION",
+        "title_accent": "V3",
+        "plain_title": "AUTO AUDITION V3",
+        "desc_template": (
+            'Nhận diện mũi tên  •  Nút Đỏ đảo chiều  •  Canh bi bấm '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">SPACE</span> tự động.'
+        ),
+        "settings_title": "Cài đặt Audition V3",
+    },
+    {
+        "id": "vat_sua_bo",
+        "nav_label": "Vắt Sữa Bò [E]",
+        "title_main": "AUTO VẮT SỮA BÒ",
+        "title_accent": "[E]",
+        "plain_title": "AUTO VẮT SỮA BÒ [E]",
+        "desc_template": (
+            'Tự động quét chữ '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">E</span> '
+            'và giải minigame vòng tròn W / A / S / D.'
+        ),
+        "settings_title": "Cài đặt Vắt Sữa Bò [E]",
+    },
+    {
+        "id": "cau_ca",
+        "nav_label": "Câu Cá V3",
+        "title_main": "AUTO CÂU CÁ",
+        "title_accent": "V3",
+        "plain_title": "AUTO CÂU CÁ V3",
+        "desc_template": (
+            'Nhấn phím '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">4</span> '
+            '• Click Confirm  •  Quét hồ nước & bám chuột theo cá.'
+        ),
+        "settings_title": "Cài đặt Câu Cá V3",
+    },
+    {
+        "id": "dam_boc",
+        "nav_label": "Đấm Bốc",
+        "title_main": "AUTO ĐẤM BỐC",
+        "title_accent": "PRO",
+        "plain_title": "AUTO ĐẤM BỐC",
+        "desc_template": (
+            'Tự click Bắt đầu  •  Quét 1ms bấm '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">Q / D</span> '
+            'cực nhanh  •  Tự click Tập tiếp.'
+        ),
+        "settings_title": "Cài đặt Đấm Bốc (Bao Đấm)",
+    },
+    {
+        "id": "mo_rac",
+        "nav_label": "Mở Rác (Auto E)",
+        "title_main": "AUTO MỞ RÁC",
+        "title_accent": "[E]",
+        "plain_title": "AUTO MỞ RÁC (AUTO E)",
+        "desc_template": (
+            'Tự động nhấn giữ phím '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">E</span> '
+            'chuẩn DirectInput theo chu kỳ 5 giây.'
+        ),
+        "settings_title": "Cài đặt Mở Rác (Auto E)",
+    },
+]
+
+
+def _px(val: float, s: float, minimum: int = 1) -> int:
+    return max(minimum, int(round(val * s)))
+
+
+def build_cyber_qss(s: float) -> str:
+    """Generate scale-proportional neon cyberpunk stylesheet."""
+    f_body = _px(12, s, 9)
+    f_small = _px(11, s, 8)
+    f_log = _px(11, s, 8)
+    r_card = _px(12, s, 7)
+    r_sub = _px(9, s, 6)
+    r_btn = _px(8, s, 5)
+    groove_h = _px(7, s, 5)
+    handle_d = _px(15, s, 11)
+    handle_m = -max(4, int(round((handle_d - groove_h) / 2.0 + 1)))
+
+    return f"""
+QWidget {{
+    font-family: "Segoe UI", sans-serif;
+    color: #e6ecff;
+    font-size: {f_body}px;
+}}
+
+QPushButton#TitleBtn {{
+    background: transparent;
+    border: none;
+    color: #9aa7cc;
+    font-size: {_px(12, s, 10)}px;
+    border-radius: 5px;
+}}
+QPushButton#TitleBtn:hover {{
+    background: rgba(139, 92, 246, 0.24);
+    color: #ffffff;
+}}
+QPushButton#TitleCloseBtn {{
+    background: transparent;
+    border: none;
+    color: #9aa7cc;
+    font-size: {_px(12, s, 10)}px;
+    border-radius: 5px;
+}}
+QPushButton#TitleCloseBtn:hover {{
+    background: #e11d48;
+    color: #ffffff;
+}}
+
+/* Zoom controls in title bar */
+QFrame#ZoomBar {{
+    background: rgba(20, 24, 48, 0.88);
+    border: 1px solid rgba(112, 124, 230, 0.38);
+    border-radius: {_px(8, s, 6)}px;
+}}
+QPushButton#ZoomStepBtn {{
+    background: transparent;
+    border: none;
+    color: #c4b5fd;
+    font-size: {_px(13, s, 11)}px;
+    font-weight: 800;
+    border-radius: {_px(5, s, 4)}px;
+}}
+QPushButton#ZoomStepBtn:hover {{
+    background: rgba(124, 58, 237, 0.40);
+    color: #ffffff;
+}}
+QPushButton#ZoomPctBtn {{
+    background: transparent;
+    border: none;
+    color: #7dd3fc;
+    font-size: {_px(11, s, 9)}px;
+    font-weight: 700;
+    padding: 0 {_px(4, s, 2)}px;
+}}
+QPushButton#ZoomPctBtn:hover {{
+    color: #ffffff;
+}}
+
+/* Containers & Cards (solid pre-blended hex for zero cascading alpha-repaint overhead) */
+QFrame#MainPanelFrame {{
+    background: #0d1022;
+    border: 1px solid #30376b;
+    border-radius: {_px(13, s, 8)}px;
+}}
+QFrame#GlassCard {{
+    background: #12162e;
+    border: 1px solid #2e3668;
+    border-radius: {r_card}px;
+}}
+QFrame#SettingsCard {{
+    background: #131733;
+    border: 1.2px solid #3d4e9e;
+    border-radius: {r_card}px;
+}}
+QFrame#SubRowCard {{
+    background: #0f1329;
+    border: 1px solid #28305c;
+    border-radius: {r_sub}px;
+}}
+QFrame#InfoBox {{
+    background: #101733;
+    border: 1px solid #24577d;
+    border-radius: {r_sub}px;
+}}
+QFrame#SidebarFooter {{
+    background: #141833;
+    border: 1px solid #443985;
+    border-radius: {r_card}px;
+}}
+QFrame#LogCard {{
+    background: #0c0f20;
+    border: 1px solid #2c3362;
+    border-radius: {r_card}px;
+}}
+
+/* Badges & Pills */
+QFrame#HeaderIconBox {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 rgba(124, 58, 237, 0.48),
+        stop:1 rgba(59, 130, 246, 0.36));
+    border: 1.4px solid #8b5cf6;
+    border-radius: {_px(10, s, 6)}px;
+}}
+QFrame#F3Badge {{
+    background: rgba(16, 185, 129, 0.14);
+    border: 1.2px solid #22c55e;
+    border-radius: {_px(13, s, 9)}px;
+}}
+QLabel#StatusPill {{
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid rgba(52, 211, 153, 0.48);
+    color: #4ade80;
+    border-radius: {_px(11, s, 8)}px;
+    padding: {_px(2, s, 1)}px {_px(14, s, 8)}px;
+    min-height: {_px(16, s, 13)}px;
+    font-size: {f_small}px;
+    font-weight: 700;
+}}
+QLabel#ValuePill {{
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.40);
+    color: #4ade80;
+    border-radius: {_px(8, s, 6)}px;
+    padding: {_px(2, s, 1)}px {_px(9, s, 6)}px;
+    min-height: {_px(16, s, 13)}px;
+    font-size: {f_small}px;
+    font-weight: 700;
+}}
+QLabel#TagPill {{
+    background: rgba(30, 36, 70, 0.85);
+    border: 1px solid rgba(129, 140, 248, 0.32);
+    color: #a5b4fc;
+    border-radius: {_px(7, s, 5)}px;
+    padding: {_px(2, s, 1)}px {_px(9, s, 6)}px;
+    font-size: {_px(10.5, s, 8)}px;
+    font-weight: 600;
+}}
+
+/* Secondary Cyber Buttons */
+QPushButton#CyberActionBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(91, 33, 182, 0.60),
+        stop:1 rgba(55, 48, 163, 0.55));
+    border: 1.2px solid #8b5cf6;
+    border-radius: {r_btn}px;
+    color: #eef2ff;
+    font-size: {f_small}px;
+    font-weight: 600;
+    padding: {_px(4, s, 2)}px {_px(12, s, 7)}px;
+}}
+QPushButton#CyberActionBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(124, 58, 237, 0.85),
+        stop:1 rgba(79, 70, 229, 0.80));
+    border: 1.2px solid #c4b5fd;
+}}
+QPushButton#CyberSubBtn {{
+    background: rgba(29, 35, 68, 0.88);
+    border: 1px solid rgba(110, 124, 220, 0.36);
+    border-radius: {r_btn}px;
+    color: #d8e1ff;
+    font-size: {f_small}px;
+    font-weight: 600;
+    padding: {_px(4, s, 2)}px {_px(10, s, 6)}px;
+}}
+QPushButton#CyberSubBtn:hover {{
+    background: rgba(48, 57, 108, 0.95);
+    border: 1px solid #818cf8;
+    color: #ffffff;
+}}
+QPushButton#ClearLogBtn {{
+    background: rgba(27, 32, 62, 0.85);
+    border: 1px solid rgba(112, 124, 230, 0.34);
+    border-radius: {_px(6, s, 4)}px;
+    color: #cbd5f5;
+    font-size: {_px(10.5, s, 8)}px;
+    font-weight: 600;
+    padding: {_px(2, s, 1)}px {_px(9, s, 6)}px;
+}}
+QPushButton#ClearLogBtn:hover {{
+    background: rgba(67, 56, 202, 0.50);
+    border: 1px solid #a78bfa;
+    color: #ffffff;
+}}
+
+/* Gradient Slider */
+QSlider::groove:horizontal {{
+    height: {groove_h}px;
+    background: #171c36;
+    border: 1px solid rgba(99, 102, 241, 0.30);
+    border-radius: {max(2, groove_h // 2)}px;
+}}
+QSlider::sub-page:horizontal {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 #7c3aed,
+        stop:0.55 #6366f1,
+        stop:1 #38bdf8);
+    border-radius: {max(2, groove_h // 2)}px;
+}}
+QSlider::handle:horizontal {{
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,
+        stop:0 #ffffff,
+        stop:0.65 #e0f2fe,
+        stop:1 #38bdf8);
+    border: 2px solid #93c5fd;
+    width: {handle_d}px;
+    height: {handle_d}px;
+    margin: {handle_m}px 0;
+    border-radius: {max(6, (handle_d + 4) // 2)}px;
+}}
+QSlider::handle:horizontal:hover {{
+    border: 2px solid #ffffff;
+}}
+
+/* Inputs & ComboBox */
+QLineEdit {{
+    background: #0f1328;
+    border: 1px solid rgba(110, 124, 225, 0.40);
+    border-radius: {_px(6, s, 4)}px;
+    padding: {_px(3, s, 2)}px {_px(7, s, 4)}px;
+    color: #f1f5ff;
+    font-size: {f_small}px;
+    font-weight: 600;
+}}
+QLineEdit:focus {{
+    border: 1px solid #38bdf8;
+}}
+QComboBox {{
+    background: #141936;
+    border: 1px solid rgba(110, 124, 225, 0.42);
+    border-radius: {r_btn}px;
+    padding: {_px(3, s, 2)}px {_px(8, s, 5)}px;
+    color: #e6ecff;
+    font-size: {f_small}px;
+}}
+QComboBox:hover {{
+    border: 1px solid #8b5cf6;
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: {_px(20, s, 14)}px;
+}}
+QComboBox QAbstractItemView {{
+    background: #12162e;
+    border: 1px solid #6366f1;
+    color: #e6ecff;
+    selection-background-color: #6d28d9;
+}}
+
+/* Progress Bar */
+QProgressBar {{
+    background: #12162c;
+    border: 1px solid rgba(110, 124, 225, 0.35);
+    border-radius: {_px(6, s, 4)}px;
+    text-align: center;
+    color: transparent;
+}}
+QProgressBar::chunk {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 #7c3aed,
+        stop:0.5 #38bdf8,
+        stop:1 #4ade80);
+    border-radius: {_px(5, s, 3)}px;
+}}
+
+/* Log Box */
+QTextEdit#LogText {{
+    background: #090b15;
+    border: 1px solid rgba(85, 96, 185, 0.24);
+    border-radius: {_px(8, s, 5)}px;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {f_log}px;
+    color: #d7e0f7;
+    padding: {_px(5, s, 3)}px {_px(7, s, 4)}px;
+}}
+
+/* Scrollbar */
+QScrollArea {{
+    background: transparent;
+    border: none;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 6px;
+    margin: 2px;
+}}
+QScrollBar::handle:vertical {{
+    background: rgba(129, 140, 248, 0.38);
+    border-radius: 3px;
+    min-height: 20px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: rgba(167, 139, 250, 0.65);
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+"""
+
+
+class MapTurnHubWindow(QMainWindow):
+    EDGE_MARGIN = 7
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Map Turn Hub - Phím F3 Bật/Tắt")
+        self.setWindowIcon(QIcon(make_ui_pixmap("app", "#38bdf8", 32)))
+        self.setMouseTracking(True)
+
+        # Opaque frameless window (GPU-accelerated, rounded natively via Windows 11 DWM)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
+
+        self._resizing_programmatically = False
+        self._ignore_auto_fit_until = 0.0
+        self._screen_signal_connected_handle = None
+        self._last_cursor_edges = Qt.Edge(0)
+
+        # Coalesced status/progress slots to prevent UI flooding when workers loop fast
+        self._pending_lock = threading.Lock()
+        self._pending_status: tuple[str, str, str, str] | None = None
+        self._pending_progress: tuple[str, float, float] | None = None
+        self._rendered_status_text = ""
+        self._rendered_status_style = ""
+        self._rendered_detail_text = ""
+
+        self.ui_queue: queue.Queue = queue.Queue()
+        self.app_closing = threading.Event()
+        self.is_snipping = False
+        self._active_snipper: ScreenSnipper | None = None
+
+        # Settings (ui_scale = physical scale user chose, e.g. 0.80 = 80%)
+        self.hub_cfg = load_hub_settings()
+        self.target_phys_scale = float(
+            max(MIN_SCALE, min(MAX_SCALE, self.hub_cfg.get("ui_scale", DEFAULT_SCALE)))
+        )
+        self.ui_scale = self.target_phys_scale
+
+        # Shared config for Vắt Sữa Bò
+        self.vsb_cfg = load_config()
+        self.monitors = list_monitors()
+        if self.vsb_cfg.get("monitor_index") is None and self.monitors:
+            primary = next((idx for idx, _m, pri in self.monitors if pri), 1)
+            self.vsb_cfg["monitor_index"] = primary
+            save_config(self.vsb_cfg)
+
+        # Default OFF so Windows 11 keeps FiveM in hardware DirectFlip mode (zero game FPS drop)
+        self.always_on_top = bool(self.hub_cfg.get("always_on_top", False))
+        self._apply_topmost_flag(self.always_on_top, reshow=False)
+
+        self.selected_turn_id = "audition"
+        self.active_running_turn_id: str | None = None
+
+        # Instantiate all 5 workers
+        self.workers = {
+            "audition": AuditionTurnWorker(
+                on_log=lambda m: self._post_log("audition", m),
+                on_status=lambda t, c, d: self._post_status("audition", t, c, d),
+            ),
+            "vat_sua_bo": VatSuaBoTurnWorker(
+                on_log=lambda m: self._post_log("vat_sua_bo", m),
+                on_status=lambda t, c, d: self._post_status("vat_sua_bo", t, c, d),
+                cfg=self.vsb_cfg,
+            ),
+            "cau_ca": CauCaTurnWorker(
+                on_log=lambda m: self._post_log("cau_ca", m),
+                on_status=lambda t, c, d: self._post_status("cau_ca", t, c, d),
+            ),
+            "dam_boc": DamBocTurnWorker(
+                on_log=lambda m: self._post_log("dam_boc", m),
+                on_status=lambda t, c, d: self._post_status("dam_boc", t, c, d),
+            ),
+            "mo_rac": MoRacTurnWorker(
+                on_log=lambda m: self._post_log("mo_rac", m),
+                on_status=lambda t, c, d: self._post_status("mo_rac", t, c, d),
+                on_progress=lambda f, r: self._post_progress("mo_rac", f, r),
+            ),
+        }
+
+        self.nav_buttons: dict[str, CyberNavButton] = {}
+        self.panel_indices: dict[str, int] = {}
+        self._scalable_checkboxes: list[CyberCheckBox] = []
+        self._scalable_action_btns: list[tuple[QPushButton, int]] = []
+
+        self._build_ui()
+        self._install_zoom_shortcuts()
+        self._load_vsb_template_preview()
+        self._select_turn("audition", initial=True)
+        self._apply_scale(self.ui_scale, resize_window=True, save=False)
+
+        # Debounce timer for auto-scaling when manually dragging window edges
+        self._auto_fit_timer = QTimer(self)
+        self._auto_fit_timer.setSingleShot(True)
+        self._auto_fit_timer.timeout.connect(self._on_auto_fit_timeout)
+
+        # Global F3 hotkey thread
+        self._hotkey_thread = threading.Thread(target=self._hotkey_loop, daemon=True)
+        self._hotkey_thread.start()
+
+        # Adaptive UI timer: 100ms when idle (almost 0% CPU), 50ms when a turn is active
+        self._ui_timer = QTimer(self)
+        self._ui_timer.timeout.connect(self._drain_ui_queue)
+        self._ui_timer.start(100)
+
+        # Install event filter on application to track mouse near window edges for 8-way resize
+        self.root.setMouseTracking(True)
+        self.root.installEventFilter(self)
+
+    # ================= NATIVE DWM MOVE / RESIZE & MIXED-DPI GUARD =================
+    def _apply_dwm_rounded_corners(self):
+        """Enable hardware-accelerated Windows 11 rounded corners & native shadow."""
+        try:
+            hwnd = int(self.winId())
+            dwm = ctypes.windll.dwmapi
+            # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+            pref = ctypes.c_int(2)
+            dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        except Exception:
+            pass
+
+    def _hook_screen_changed(self):
+        wh = self.windowHandle()
+        if wh is not None and wh is not self._screen_signal_connected_handle:
+            self._screen_signal_connected_handle = wh
+            wh.screenChanged.connect(self._on_screen_changed)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_dwm_rounded_corners()
+        self._hook_screen_changed()
+
+    def _on_screen_changed(self, _screen):
+        """Prevent mixed-DPI (100% <-> 125%) monitor crossings from stretching or lagging."""
+        self._ignore_auto_fit_until = time.monotonic() + 0.55
+        if hasattr(self, "_auto_fit_timer"):
+            self._auto_fit_timer.stop()
+        QTimer.singleShot(60, self._stabilize_size_after_screen_change)
+
+    def _stabilize_size_after_screen_change(self):
+        if self.isMaximized() or self.app_closing.is_set():
+            return
+        scr = self.screen()
+        dpr = float(scr.devicePixelRatio()) if scr else 1.0
+        # Compensate for secondary monitor DPI (e.g. 125%) so physical size stays identical!
+        desired_logical = round(max(0.55, min(MAX_SCALE, self.target_phys_scale / max(1.0, dpr))), 2)
+        if scr:
+            avail = scr.availableGeometry()
+            max_s = min((avail.width() * 0.92) / float(BASE_W), (avail.height() * 0.92) / float(BASE_H))
+            desired_logical = round(max(0.55, min(desired_logical, max_s)), 2)
+
+        if abs(desired_logical - self.ui_scale) >= 0.02 or abs(self.width() - int(BASE_W * desired_logical)) > 8:
+            self._apply_scale(desired_logical, resize_window=True, save=False, update_phys_target=False)
+
+    def _hit_test_qt_edges(self, pos: QPoint) -> Qt.Edge:
+        if self.isMaximized():
+            return Qt.Edge(0)
+        m = self.EDGE_MARGIN
+        edges = Qt.Edge(0)
+        if pos.x() <= m:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - m:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= m:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - m:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _cursor_for_qt_edges(self, edges: Qt.Edge):
+        l = bool(edges & Qt.Edge.LeftEdge)
+        r = bool(edges & Qt.Edge.RightEdge)
+        t = bool(edges & Qt.Edge.TopEdge)
+        b = bool(edges & Qt.Edge.BottomEdge)
+        if (l and t) or (r and b):
+            return Qt.CursorShape.SizeFDiagCursor
+        if (r and t) or (l and b):
+            return Qt.CursorShape.SizeBDiagCursor
+        if l or r:
+            return Qt.CursorShape.SizeHorCursor
+        if t or b:
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.ArrowCursor
+
+    def eventFilter(self, obj, event):
+        if obj is self.root:
+            et = event.type()
+            if et == QEvent.Type.MouseMove:
+                pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                edges = self._hit_test_qt_edges(pos)
+                if edges != self._last_cursor_edges:
+                    self._last_cursor_edges = edges
+                    self.setCursor(self._cursor_for_qt_edges(edges))
+            elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                edges = self._hit_test_qt_edges(pos)
+                if edges != Qt.Edge(0):
+                    wh = self.windowHandle()
+                    if wh is not None and wh.startSystemResize(edges):
+                        return True
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._resizing_programmatically or not hasattr(self, "_auto_fit_timer"):
+            return
+        if time.monotonic() < self._ignore_auto_fit_until:
+            return
+        # Wait 220ms after user stops dragging before re-applying QSS scale (zero mid-drag lag)
+        self._auto_fit_timer.start(220)
+
+    def _on_auto_fit_timeout(self):
+        if time.monotonic() < self._ignore_auto_fit_until:
+            return
+        # Guard against crazy OS geometry glitches
+        if self.width() > 2600 or self.height() > 2000:
+            self._stabilize_size_after_screen_change()
+            return
+        target = min(self.width() / float(BASE_W), self.height() / float(BASE_H))
+        target = round(max(MIN_SCALE, min(MAX_SCALE, target)), 2)
+        if abs(target - self.ui_scale) >= 0.03:
+            self._apply_scale(target, resize_window=False, save=True)
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self.zoom_step(+0.05)
+            elif delta < 0:
+                self.zoom_step(-0.05)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def _install_zoom_shortcuts(self):
+        QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self.zoom_step(+0.05))
+        QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self.zoom_step(+0.05))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.zoom_step(-0.05))
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self._apply_physical_scale(DEFAULT_SCALE, save=True))
+
+    def zoom_step(self, delta: float):
+        new_phys = round(max(MIN_SCALE, min(MAX_SCALE, self.target_phys_scale + delta)), 2)
+        self._apply_physical_scale(new_phys, save=True)
+
+    def cycle_zoom_preset(self):
+        for p in ZOOM_PRESETS:
+            if p > self.target_phys_scale + 0.03:
+                self._apply_physical_scale(p, save=True)
+                return
+        self._apply_physical_scale(ZOOM_PRESETS[0], save=True)
+
+    def _apply_physical_scale(self, phys_scale: float, save: bool = True):
+        self.target_phys_scale = round(max(MIN_SCALE, min(MAX_SCALE, float(phys_scale))), 2)
+        scr = self.screen()
+        dpr = float(scr.devicePixelRatio()) if scr else 1.0
+        logical_s = round(max(0.55, min(MAX_SCALE, self.target_phys_scale / max(1.0, dpr))), 2)
+        self._apply_scale(logical_s, resize_window=True, save=save, update_phys_target=False)
+
+    def _apply_scale(
+        self,
+        scale: float,
+        resize_window: bool = True,
+        save: bool = True,
+        update_phys_target: bool = True,
+    ):
+        s = round(max(0.55, min(MAX_SCALE, float(scale))), 2)
+        self.ui_scale = s
+        if update_phys_target:
+            scr = self.screen()
+            dpr = float(scr.devicePixelRatio()) if scr else 1.0
+            self.target_phys_scale = round(max(MIN_SCALE, min(MAX_SCALE, s * dpr)), 2)
+
+        # Update QSS
+        self.setStyleSheet(build_cyber_qss(s))
+
+        # Update Title Bar & Zoom Pill
+        self.title_bar.setFixedHeight(_px(36, s, 28))
+        self.tb_lay.setContentsMargins(_px(12, s, 8), _px(3, s, 2), _px(8, s, 6), 0)
+        self.app_ico.setPixmap(make_ui_pixmap("app", "#38bdf8", _px(18, s, 14)))
+        self.tb_title.setStyleSheet(f"color: #dbe4ff; font-size: {_px(12, s, 9)}px; font-weight: 600;")
+
+        self.zoom_bar.setFixedHeight(_px(24, s, 20))
+        zb_sz = _px(22, s, 18)
+        self.zoom_out_btn.setFixedSize(zb_sz, _px(20, s, 16))
+        self.zoom_in_btn.setFixedSize(zb_sz, _px(20, s, 16))
+        self.zoom_pct_btn.setText(f"{int(round(self.target_phys_scale * 100))}%")
+
+        ctrl_w, ctrl_h = _px(30, s, 24), _px(24, s, 20)
+        self.btn_min.setFixedSize(ctrl_w, ctrl_h)
+        self.btn_max.setFixedSize(ctrl_w, ctrl_h)
+        self.btn_close.setFixedSize(ctrl_w, ctrl_h)
+
+        # Body & Sidebar spacing
+        self.body_lay.setContentsMargins(_px(12, s, 8), _px(10, s, 6), _px(12, s, 8), _px(10, s, 6))
+        self.body_lay.setSpacing(_px(12, s, 8))
+
+        self.sidebar.setFixedWidth(_px(230, s, 152))
+        self.sb_lay.setSpacing(_px(7, s, 4))
+
+        self.logo_widget.set_ui_scale(s)
+        self.brand_title.setStyleSheet(
+            f"color: #ffffff; font-size: {_px(18.5, s, 12)}px; font-weight: 900; "
+            f"font-style: italic; letter-spacing: {max(0.5, round(1.3 * s, 1))}px;"
+        )
+        self.brand_sub.setStyleSheet(
+            f"color: #a78bfa; font-size: {_px(11, s, 8)}px; font-weight: 600; font-style: italic;"
+        )
+        self.sec_lbl.setStyleSheet(
+            f"color: #818cf8; font-size: {_px(10.5, s, 8)}px; font-weight: 800; letter-spacing: 0.8px;"
+        )
+
+        for btn in self.nav_buttons.values():
+            btn.set_ui_scale(s)
+
+        # Sidebar footer
+        self.fc_lay.setContentsMargins(_px(11, s, 7), _px(10, s, 7), _px(11, s, 7), _px(10, s, 7))
+        self.fc_lay.setSpacing(_px(8, s, 5))
+        self.topmost_switch.set_ui_scale(s)
+        self.top_lbl.setStyleSheet(f"color: #e2e8ff; font-size: {_px(11.5, s, 9)}px; font-weight: 600;")
+        adm_ok = is_admin()
+        self.crown_lbl.setPixmap(make_ui_pixmap("crown", "#fbbf24" if adm_ok else "#f97316", _px(15, s, 12)))
+        self.adm_txt.setStyleSheet(
+            f"color: {'#4ade80' if adm_ok else '#fb923c'}; font-size: {_px(10.5, s, 8)}px; font-weight: 700;"
+        )
+        self.hk_lbl.setStyleSheet(f"color: #9aa7cc; font-size: {_px(10.5, s, 8)}px; line-height: 1.35;")
+        self.ver_txt.setStyleSheet(f"color: #6b769e; font-size: {_px(10, s, 8)}px; font-style: italic;")
+
+        # Right main panel
+        self.mf_lay.setContentsMargins(_px(15, s, 9), _px(12, s, 8), _px(15, s, 9), _px(12, s, 8))
+        self.mf_lay.setSpacing(_px(10, s, 6))
+
+        # Header
+        box_sz = _px(46, s, 32)
+        self.header_icon_box.setFixedSize(box_sz, box_sz)
+        self.f3_badge.setFixedHeight(_px(30, s, 23))
+        self.f3_bolt.setPixmap(make_ui_pixmap("bolt", "#4ade80", _px(14, s, 11)))
+        self.f3_txt.setStyleSheet(
+            f"color: #4ade80; font-size: {_px(11, s, 8)}px; font-weight: 800; letter-spacing: 0.5px;"
+        )
+        self._update_header_texts()
+
+        # Status card
+        self.sc_lay.setContentsMargins(_px(14, s, 8), _px(8, s, 5), _px(14, s, 8), _px(8, s, 5))
+        self.sc_lay.setSpacing(_px(5, s, 3))
+        self._refresh_run_state_ui()
+
+        # Hero button
+        self.hero_btn.set_ui_scale(s)
+
+        # Settings card
+        self.set_lay.setContentsMargins(_px(14, s, 9), _px(10, s, 7), _px(14, s, 9), _px(11, s, 7))
+        self.set_lay.setSpacing(_px(8, s, 5))
+        self.gear_lbl.setPixmap(make_ui_pixmap("gear", "#c4b5fd", _px(17, s, 13)))
+        self.settings_title_lbl.setStyleSheet(
+            f"color: #ffffff; font-size: {_px(13.5, s, 10)}px; font-weight: 800;"
+        )
+
+        # Icons inside settings
+        b_sz = _px(15, s, 12)
+        i_sz = _px(17, s, 13)
+        self.aud_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
+        self.mr_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
+        for ico in (self.aud_info_ico, self.cc_info_ico, self.db_info_ico, self.mr_info_ico):
+            ico.setPixmap(make_ui_pixmap("info", "#38bdf8", i_sz))
+
+        info_font = f"color: #b7c4e6; font-size: {_px(11.5, s, 9)}px;"
+        for lbl in (self.aud_info_txt, self.cc_info_txt, self.db_info_txt, self.mr_info_txt):
+            lbl.setStyleSheet(info_font)
+
+        for cb in self._scalable_checkboxes:
+            cb.set_ui_scale(s)
+        for btn, base_h in self._scalable_action_btns:
+            btn.setFixedHeight(_px(base_h, s, 24))
+
+        self.cc_cx_edit.setFixedWidth(_px(72, s, 50))
+        self.cc_cy_edit.setFixedWidth(_px(72, s, 50))
+        self.mr_progress.setFixedHeight(_px(13, s, 9))
+
+        # Log card
+        self.lc_lay.setContentsMargins(_px(12, s, 8), _px(8, s, 5), _px(12, s, 8), _px(8, s, 5))
+        self.list_ico.setPixmap(make_ui_pixmap("list", "#a78bfa", _px(15, s, 12)))
+        self.lh_lbl.setStyleSheet(
+            f"color: #dbe4ff; font-size: {_px(10.5, s, 8)}px; font-weight: 800; letter-spacing: 0.7px;"
+        )
+        self.log_box.setFixedHeight(_px(94, s, 54))
+
+        # Keep template preview crisp
+        self._load_vsb_template_preview()
+
+        # Minimum size always allows shrinking cleanly across 100% and 125% monitors
+        self.setMinimumSize(int(round(BASE_W * 0.54)), int(round(BASE_H * 0.54)))
+
+        if resize_window and not self.isMaximized():
+            new_w = int(round(BASE_W * s))
+            new_h = int(round(BASE_H * s))
+            self._resizing_programmatically = True
+            try:
+                old_center = self.frameGeometry().center()
+                self.resize(new_w, new_h)
+                if self.isVisible():
+                    fg = self.frameGeometry()
+                    fg.moveCenter(old_center)
+                    # Keep title bar inside screen bounds
+                    scr = self.screen() or QApplication.primaryScreen()
+                    if scr:
+                        avail = scr.availableGeometry()
+                        nx = max(avail.left(), min(avail.right() - fg.width(), fg.left()))
+                        ny = max(avail.top(), min(avail.bottom() - fg.height(), fg.top()))
+                        self.move(nx, ny)
+            finally:
+                self._resizing_programmatically = False
+
+        if save:
+            self.hub_cfg["ui_scale"] = self.target_phys_scale
+            save_hub_settings(self.hub_cfg)
+
+    def _update_header_texts(self):
+        s = self.ui_scale
+        meta = self._get_meta(self.selected_turn_id)
+        ico_sz = _px(23, s, 16)
+        self.header_icon_lbl.setPixmap(make_turn_icon(self.selected_turn_id, "#ffffff", ico_sz).pixmap(QSize(ico_sz, ico_sz)))
+        t_sz = _px(20, s, 13)
+        self.header_title.setText(
+            f'<span style="color:#ffffff; font-size:{t_sz}px; font-weight:900; font-style:italic; '
+            f'letter-spacing:0.5px;">{meta["title_main"]} </span>'
+            f'<span style="color:#a78bfa; font-size:{t_sz}px; font-weight:900; font-style:italic;">'
+            f'{meta["title_accent"]}</span>'
+        )
+        self.header_desc.setStyleSheet(f"color: #a5b1d4; font-size: {_px(11.5, s, 9)}px;")
+        self.header_desc.setText(meta["desc_template"])
+
+    # ================= WINDOW CHROME & NATIVE DRAGGING =================
+    def _apply_topmost_flag(self, enabled: bool, reshow: bool = True):
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window
+        if enabled:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        if reshow:
+            self.show()
+            self._apply_dwm_rounded_corners()
+            self._hook_screen_changed()
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _title_mouse_press(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = self.mapFromGlobal(event.globalPosition().toPoint())
+            if self._hit_test_qt_edges(pos) != Qt.Edge(0):
+                return
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                event.accept()
+
+    def _title_double_click(self, _event):
+        self._toggle_maximize()
+
+    # ================= UI CONSTRUCTION =================
+    def _build_ui(self):
+        self.root = CyberRootFrame(self)
+        self.setCentralWidget(self.root)
+
+        outer = QVBoxLayout(self.root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ---------- CUSTOM TITLE BAR WITH ZOOM CONTROLS ----------
+        self.title_bar = QWidget()
+        self.title_bar.setFixedHeight(36)
+        self.title_bar.mousePressEvent = self._title_mouse_press
+        self.title_bar.mouseDoubleClickEvent = self._title_double_click
+
+        self.tb_lay = QHBoxLayout(self.title_bar)
+        self.tb_lay.setContentsMargins(12, 3, 8, 0)
+        self.tb_lay.setSpacing(8)
+
+        self.app_ico = QLabel()
+        self.app_ico.setPixmap(make_ui_pixmap("app", "#38bdf8", 18))
+        self.tb_lay.addWidget(self.app_ico)
+
+        self.tb_title = QLabel("Map Turn Hub - Phím F3 Bật/Tắt")
+        self.tb_lay.addWidget(self.tb_title)
+        self.tb_lay.addStretch()
+
+        # Zoom control pill: [ - ]  80%  [ + ]
+        self.zoom_bar = QFrame()
+        self.zoom_bar.setObjectName("ZoomBar")
+        zb_lay = QHBoxLayout(self.zoom_bar)
+        zb_lay.setContentsMargins(3, 1, 3, 1)
+        zb_lay.setSpacing(2)
+
+        self.zoom_out_btn = QPushButton("−")
+        self.zoom_out_btn.setObjectName("ZoomStepBtn")
+        self.zoom_out_btn.setToolTip("Thu nhỏ giao diện (Ctrl + -)")
+        self.zoom_out_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_out_btn.clicked.connect(lambda: self.zoom_step(-0.05))
+        zb_lay.addWidget(self.zoom_out_btn)
+
+        self.zoom_pct_btn = QPushButton("80%")
+        self.zoom_pct_btn.setObjectName("ZoomPctBtn")
+        self.zoom_pct_btn.setToolTip("Bấm để đổi nhanh kích thước: 65% / 80% / 100%")
+        self.zoom_pct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_pct_btn.clicked.connect(self.cycle_zoom_preset)
+        zb_lay.addWidget(self.zoom_pct_btn)
+
+        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn.setObjectName("ZoomStepBtn")
+        self.zoom_in_btn.setToolTip("Phóng to giao diện (Ctrl + +)")
+        self.zoom_in_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_in_btn.clicked.connect(lambda: self.zoom_step(+0.05))
+        zb_lay.addWidget(self.zoom_in_btn)
+
+        self.tb_lay.addWidget(self.zoom_bar)
+        self.tb_lay.addSpacing(4)
+
+        self.btn_min = QPushButton("—")
+        self.btn_min.setObjectName("TitleBtn")
+        self.btn_min.clicked.connect(self.showMinimized)
+
+        self.btn_max = QPushButton("▢")
+        self.btn_max.setObjectName("TitleBtn")
+        self.btn_max.clicked.connect(self._toggle_maximize)
+
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setObjectName("TitleCloseBtn")
+        self.btn_close.clicked.connect(self.close)
+
+        self.tb_lay.addWidget(self.btn_min)
+        self.tb_lay.addWidget(self.btn_max)
+        self.tb_lay.addWidget(self.btn_close)
+        outer.addWidget(self.title_bar)
+
+        div_top = QFrame()
+        div_top.setFixedHeight(1)
+        div_top.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            "stop:0 rgba(139,92,246,0.45), stop:0.5 rgba(56,189,248,0.30), stop:1 rgba(139,92,246,0.20));"
+        )
+        outer.addWidget(div_top)
+
+        # ---------- BODY ----------
+        body = QWidget()
+        self.body_lay = QHBoxLayout(body)
+        self.body_lay.setContentsMargins(12, 10, 12, 10)
+        self.body_lay.setSpacing(12)
+        outer.addWidget(body, 1)
+
+        # ========== LEFT SIDEBAR ==========
+        self.sidebar = QWidget()
+        self.sb_lay = QVBoxLayout(self.sidebar)
+        self.sb_lay.setContentsMargins(3, 2, 3, 2)
+        self.sb_lay.setSpacing(7)
+
+        logo_wrap = QHBoxLayout()
+        logo_wrap.addStretch()
+        self.logo_widget = NeonMLogoWidget()
+        logo_wrap.addWidget(self.logo_widget)
+        logo_wrap.addStretch()
+        self.sb_lay.addLayout(logo_wrap)
+
+        self.brand_title = QLabel("MAP TURN HUB")
+        self.brand_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sb_lay.addWidget(self.brand_title)
+
+        self.brand_sub = QLabel("Smart Turn - Auto Features")
+        self.brand_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sb_lay.addWidget(self.brand_sub)
+
+        sb_div = QFrame()
+        sb_div.setFixedHeight(1)
+        sb_div.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            "stop:0 rgba(139,92,246,0.0), stop:0.5 rgba(139,92,246,0.65), stop:1 rgba(56,189,248,0.0));"
+        )
+        self.sb_lay.addWidget(sb_div)
+
+        sec_row = QHBoxLayout()
+        sec_row.setContentsMargins(3, 2, 3, 1)
+        self.sec_lbl = QLabel("DANH SÁCH TURN")
+        sec_row.addWidget(self.sec_lbl)
+        sec_row.addStretch()
+        bars = QLabel("▮▮▮")
+        bars.setStyleSheet("color: rgba(139, 92, 246, 0.72); font-size: 9px;")
+        sec_row.addWidget(bars)
+        self.sb_lay.addLayout(sec_row)
+
+        for meta in TURN_META:
+            tid = meta["id"]
+            btn = CyberNavButton(tid, meta["nav_label"])
+            btn.clicked.connect(lambda _checked=False, t=tid: self._select_turn(t))
+            self.sb_lay.addWidget(btn)
+            self.nav_buttons[tid] = btn
+
+        self.sb_lay.addStretch(1)
+
+        # Sidebar Footer Card
+        foot_card = QFrame()
+        foot_card.setObjectName("SidebarFooter")
+        self.fc_lay = QVBoxLayout(foot_card)
+        self.fc_lay.setContentsMargins(11, 10, 11, 10)
+        self.fc_lay.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(7)
+        self.topmost_switch = NeonToggleSwitch(checked=self.always_on_top)
+        self.topmost_switch.toggled.connect(self._on_topmost_toggled)
+        top_row.addWidget(self.topmost_switch)
+        self.top_lbl = QLabel("Luôn trên cùng")
+        top_row.addWidget(self.top_lbl)
+        top_row.addStretch()
+        self.fc_lay.addLayout(top_row)
+
+        adm_row = QHBoxLayout()
+        adm_row.setSpacing(5)
+        self.crown_lbl = QLabel()
+        adm_row.addWidget(self.crown_lbl)
+        self.adm_txt = QLabel("Admin: ĐÃ BẬT ✓" if is_admin() else "Admin: CHƯA BẬT !")
+        adm_row.addWidget(self.adm_txt)
+        adm_row.addStretch()
+        self.fc_lay.addLayout(adm_row)
+
+        self.hk_lbl = QLabel("F3  : Bật / Tắt turn chọn\nEND : Dừng khẩn cấp")
+        self.fc_lay.addWidget(self.hk_lbl)
+
+        self.sb_lay.addWidget(foot_card)
+
+        ver_row = QHBoxLayout()
+        ver_row.setContentsMargins(3, 1, 3, 0)
+        ver_bars = QLabel("///")
+        ver_bars.setStyleSheet("color: #7c3aed; font-size: 10px; font-weight: 900;")
+        ver_row.addWidget(ver_bars)
+        self.ver_txt = QLabel("Map Turn Hub v2.1")
+        ver_row.addWidget(self.ver_txt)
+        ver_row.addStretch()
+        self.sb_lay.addLayout(ver_row)
+
+        self.body_lay.addWidget(self.sidebar)
+
+        # ========== RIGHT MAIN PANEL ==========
+        main_frame = QFrame()
+        main_frame.setObjectName("MainPanelFrame")
+        self.mf_lay = QVBoxLayout(main_frame)
+        self.mf_lay.setContentsMargins(15, 12, 15, 12)
+        self.mf_lay.setSpacing(10)
+
+        # 1. Header Banner
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+
+        self.header_icon_box = QFrame()
+        self.header_icon_box.setObjectName("HeaderIconBox")
+        hib_lay = QVBoxLayout(self.header_icon_box)
+        hib_lay.setContentsMargins(0, 0, 0, 0)
+        self.header_icon_lbl = QLabel()
+        self.header_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hib_lay.addWidget(self.header_icon_lbl)
+        header_row.addWidget(self.header_icon_box)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        self.header_title = QLabel()
+        self.header_title.setTextFormat(Qt.TextFormat.RichText)
+        title_col.addWidget(self.header_title)
+
+        self.header_desc = QLabel()
+        self.header_desc.setTextFormat(Qt.TextFormat.RichText)
+        self.header_desc.setWordWrap(True)
+        title_col.addWidget(self.header_desc)
+        header_row.addLayout(title_col, 1)
+
+        self.f3_badge = QFrame()
+        self.f3_badge.setObjectName("F3Badge")
+        f3_lay = QHBoxLayout(self.f3_badge)
+        f3_lay.setContentsMargins(10, 0, 12, 0)
+        f3_lay.setSpacing(5)
+        self.f3_bolt = QLabel()
+        f3_lay.addWidget(self.f3_bolt)
+        self.f3_txt = QLabel("PHÍM NÓNG: F3")
+        f3_lay.addWidget(self.f3_txt)
+        header_row.addWidget(self.f3_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.mf_lay.addLayout(header_row)
+
+        # 2. Status Card
+        status_card = QFrame()
+        status_card.setObjectName("GlassCard")
+        self.sc_lay = QVBoxLayout(status_card)
+        self.sc_lay.setContentsMargins(14, 8, 14, 8)
+        self.sc_lay.setSpacing(5)
+
+        st_top = QHBoxLayout()
+        st_top.addStretch()
+        self.status_icon = QLabel()
+        st_top.addWidget(self.status_icon)
+        st_top.addSpacing(4)
+        self.status_label = QLabel("Trạng thái: Đang dừng (Nhấn F3 để chạy)")
+        st_top.addWidget(self.status_label)
+        st_top.addStretch()
+        self.sc_lay.addLayout(st_top)
+
+        st_bot = QHBoxLayout()
+        st_bot.addStretch()
+        self.detail_pill = QLabel("Sẵn sàng")
+        self.detail_pill.setObjectName("StatusPill")
+        st_bot.addWidget(self.detail_pill)
+        st_bot.addStretch()
+        self.sc_lay.addLayout(st_bot)
+
+        self.mf_lay.addWidget(status_card)
+
+        # 3. Hero CTA Button
+        self.hero_btn = CyberHeroButton("BẬT AUTO AUDITION V3  (F3)")
+        self.hero_btn.clicked.connect(self.toggle_current_turn)
+        self.mf_lay.addWidget(self.hero_btn)
+
+        # 4. Settings Card
+        settings_card = QFrame()
+        settings_card.setObjectName("SettingsCard")
+
+        self.set_lay = QVBoxLayout(settings_card)
+        self.set_lay.setContentsMargins(14, 10, 14, 11)
+        self.set_lay.setSpacing(8)
+
+        sh_row = QHBoxLayout()
+        self.gear_lbl = QLabel()
+        sh_row.addWidget(self.gear_lbl)
+        sh_row.addSpacing(4)
+        self.settings_title_lbl = QLabel("Cài đặt Audition V3")
+        sh_row.addWidget(self.settings_title_lbl)
+        sh_row.addStretch()
+        tag_lbl = QLabel("Thiết lập nâng cao")
+        tag_lbl.setObjectName("TagPill")
+        sh_row.addWidget(tag_lbl)
+        self.set_lay.addLayout(sh_row)
+
+        self.settings_stack = QStackedWidget()
+        self.settings_stack.setStyleSheet("background: transparent;")
+        self.set_lay.addWidget(self.settings_stack, 1)
+
+        self._build_panel_audition()
+        self._build_panel_vat_sua_bo()
+        self._build_panel_cau_ca()
+        self._build_panel_dam_boc()
+        self._build_panel_mo_rac()
+
+        self.mf_lay.addWidget(settings_card, 1)
+
+        # 5. Activity Log Card
+        log_card = QFrame()
+        log_card.setObjectName("LogCard")
+        self.lc_lay = QVBoxLayout(log_card)
+        self.lc_lay.setContentsMargins(12, 8, 12, 8)
+        self.lc_lay.setSpacing(5)
+
+        lh_row = QHBoxLayout()
+        self.list_ico = QLabel()
+        lh_row.addWidget(self.list_ico)
+        lh_row.addSpacing(4)
+        self.lh_lbl = QLabel("NHẬT KÝ HOẠT ĐỘNG")
+        lh_row.addWidget(self.lh_lbl)
+        lh_row.addStretch()
+
+        clear_btn = QPushButton("  Xóa log")
+        clear_btn.setObjectName("ClearLogBtn")
+        clear_btn.setIcon(QIcon(make_ui_pixmap("trash", "#a78bfa", 13)))
+        clear_btn.setIconSize(QSize(12, 12))
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.clicked.connect(self._clear_log)
+        lh_row.addWidget(clear_btn)
+        self.lc_lay.addLayout(lh_row)
+
+        self.log_box = QTextEdit()
+        self.log_box.setObjectName("LogText")
+        self.log_box.setReadOnly(True)
+        self.lc_lay.addWidget(self.log_box)
+
+        self.mf_lay.addWidget(log_card)
+        self.body_lay.addWidget(main_frame, 1)
+
+    def _wrap_scroll(self, content: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content.setStyleSheet("background: transparent;")
+        scroll.setWidget(content)
+        return scroll
+
+    # ---------- PANEL 1: AUDITION ----------
+    def _build_panel_audition(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 1, 2, 1)
+        lay.setSpacing(6)
+
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl_lay = QVBoxLayout(sl_card)
+        sl_lay.setContentsMargins(10, 6, 10, 6)
+        sl_lay.setSpacing(4)
+
+        row_top = QHBoxLayout()
+        self.aud_bolt_ico = QLabel()
+        row_top.addWidget(self.aud_bolt_ico)
+        row_top.addSpacing(2)
+        row_top.addWidget(QLabel("Độ bấm sớm SPACE (tinh chỉnh Perfect, phím [ / ])"))
+        row_top.addStretch()
+        self.aud_lead_val = QLabel("+3.0 px")
+        self.aud_lead_val.setObjectName("ValuePill")
+        row_top.addWidget(self.aud_lead_val)
+        sl_lay.addLayout(row_top)
+
+        self.aud_lead_slider = QSlider(Qt.Orientation.Horizontal)
+        self.aud_lead_slider.setRange(-60, 200)
+        self.aud_lead_slider.setValue(30)
+        self.aud_lead_slider.valueChanged.connect(self._on_aud_lead_change)
+        sl_lay.addWidget(self.aud_lead_slider)
+        lay.addWidget(sl_card)
+
+        cb_card = QFrame()
+        cb_card.setObjectName("SubRowCard")
+        cb_lay = QHBoxLayout(cb_card)
+        cb_lay.setContentsMargins(10, 5, 10, 5)
+        self.aud_limit12_cb = CyberCheckBox("Giới hạn 50% thắng ở cấp >= 12 phím (phím tắt F4)")
+        self.aud_limit12_cb.toggled.connect(self._on_aud_limit12_toggle)
+        self._scalable_checkboxes.append(self.aud_limit12_cb)
+        cb_lay.addWidget(self.aud_limit12_cb)
+        lay.addWidget(cb_card)
+
+        info = QFrame()
+        info.setObjectName("InfoBox")
+        info_lay = QHBoxLayout(info)
+        info_lay.setContentsMargins(10, 6, 10, 6)
+        info_lay.setSpacing(8)
+        self.aud_info_ico = QLabel()
+        info_lay.addWidget(self.aud_info_ico, 0, Qt.AlignmentFlag.AlignTop)
+        self.aud_info_txt = QLabel(
+            "• Nút ĐỎ đảo chiều tự động: ↑→↓, ↓→↑, ←→→, →→←.\n"
+            "• Tự động đợi hết đếm ngược 3-2-1 + delay 0.22s ở lượt đầu tiên.\n"
+            "• Lưu ý: Đóng bảng Console F8 trong FiveM để game nhận phím."
+        )
+        self.aud_info_txt.setWordWrap(True)
+        info_lay.addWidget(self.aud_info_txt, 1)
+        lay.addWidget(info)
+
+        btn_row = QHBoxLayout()
+        dbg_btn = QPushButton("  Chụp ảnh Debug Audition (F9)")
+        dbg_btn.setObjectName("CyberActionBtn")
+        dbg_btn.setIcon(QIcon(make_ui_pixmap("doc", "#c4b5fd", 15)))
+        dbg_btn.setIconSize(QSize(14, 14))
+        dbg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dbg_btn.clicked.connect(self._aud_debug_capture)
+        self._scalable_action_btns.append((dbg_btn, 34))
+        btn_row.addWidget(dbg_btn)
+        btn_row.addStretch()
+        lay.addLayout(btn_row)
+        lay.addStretch()
+
+        self.panel_indices["audition"] = self.settings_stack.addWidget(self._wrap_scroll(page))
+
+    # ---------- PANEL 2: VẮT SỮA BÒ ----------
+    def _build_panel_vat_sua_bo(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 2, 4, 2)
+        lay.setSpacing(7)
+
+        tpl_card = QFrame()
+        tpl_card.setObjectName("SubRowCard")
+        tc_lay = QVBoxLayout(tpl_card)
+        tc_lay.setContentsMargins(10, 7, 10, 8)
+        tc_lay.setSpacing(6)
+
+        tr = QHBoxLayout()
+        t_lbl = QLabel("Mẫu nhận diện [E] VẮT SỮA BÒ:")
+        t_lbl.setStyleSheet("font-weight: 700; color: #e2e8ff;")
+        tr.addWidget(t_lbl)
+        tr.addStretch()
+        self.vsb_tpl_preview = QLabel("Chưa có mẫu")
+        self.vsb_tpl_preview.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid rgba(110,124,225,0.35); border-radius: 6px; padding: 2px 6px;"
+        )
+        tr.addWidget(self.vsb_tpl_preview)
+        tc_lay.addLayout(tr)
+
+        br = QHBoxLayout()
+        br.setSpacing(6)
+        cap_btn = QPushButton("Chụp mẫu E")
+        cap_btn.setObjectName("CyberActionBtn")
+        cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cap_btn.clicked.connect(self._vsb_capture_template)
+        self._scalable_action_btns.append((cap_btn, 30))
+        br.addWidget(cap_btn, 1)
+
+        self.vsb_region_btn = QPushButton(self._vsb_region_btn_text())
+        self.vsb_region_btn.setObjectName("CyberSubBtn")
+        self.vsb_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vsb_region_btn.clicked.connect(self._vsb_select_region)
+        self._scalable_action_btns.append((self.vsb_region_btn, 30))
+        br.addWidget(self.vsb_region_btn, 1)
+
+        rst_reg = QPushButton("↺")
+        rst_reg.setObjectName("CyberSubBtn")
+        rst_reg.setFixedWidth(30)
+        rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_reg.clicked.connect(self._vsb_reset_region)
+        self._scalable_action_btns.append((rst_reg, 30))
+        br.addWidget(rst_reg)
+        tc_lay.addLayout(br)
+
+        mr = QHBoxLayout()
+        mr.setSpacing(6)
+        mr.addWidget(QLabel("Màn hình:"))
+        self.monitor_labels = [
+            f"Màn {idx} ({m['width']}x{m['height']}{' - Chính' if pri else ''})"
+            for idx, m, pri in self.monitors
+        ] or ["Màn 1"]
+        self.vsb_mon_combo = QComboBox()
+        self.vsb_mon_combo.addItems(self.monitor_labels)
+        cur_idx = self.vsb_cfg.get("monitor_index", 1)
+        cur_pos = next((i for i, (idx, _m, _p) in enumerate(self.monitors) if idx == cur_idx), 0)
+        self.vsb_mon_combo.setCurrentIndex(cur_pos)
+        self.vsb_mon_combo.currentIndexChanged.connect(self._vsb_on_monitor_change)
+        mr.addWidget(self.vsb_mon_combo, 1)
+
+        self.vsb_mg_btn = QPushButton(self._vsb_mg_btn_text())
+        self.vsb_mg_btn.setObjectName("CyberSubBtn")
+        self.vsb_mg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vsb_mg_btn.clicked.connect(self._vsb_select_mg_region)
+        self._scalable_action_btns.append((self.vsb_mg_btn, 28))
+        mr.addWidget(self.vsb_mg_btn, 1)
+
+        rst_mg = QPushButton("↺")
+        rst_mg.setObjectName("CyberSubBtn")
+        rst_mg.setFixedWidth(30)
+        rst_mg.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_mg.clicked.connect(self._vsb_reset_mg_region)
+        self._scalable_action_btns.append((rst_mg, 28))
+        mr.addWidget(rst_mg)
+        tc_lay.addLayout(mr)
+        lay.addWidget(tpl_card)
+
+        # 2-column sliders
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl_row = QHBoxLayout(sl_card)
+        sl_row.setContentsMargins(10, 7, 10, 8)
+        sl_row.setSpacing(14)
+
+        col_l = QVBoxLayout()
+        col_l.setSpacing(4)
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Ngưỡng nhận diện:"))
+        r1.addStretch()
+        self.vsb_thresh_lbl = QLabel(f"{self.vsb_cfg['threshold']:.2f}")
+        self.vsb_thresh_lbl.setObjectName("ValuePill")
+        r1.addWidget(self.vsb_thresh_lbl)
+        col_l.addLayout(r1)
+
+        self.vsb_thresh_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vsb_thresh_slider.setRange(40, 95)
+        self.vsb_thresh_slider.setValue(int(round(self.vsb_cfg["threshold"] * 100)))
+        self.vsb_thresh_slider.valueChanged.connect(self._vsb_on_thresh)
+        col_l.addWidget(self.vsb_thresh_slider)
+        sl_row.addLayout(col_l, 1)
+
+        col_r = QVBoxLayout()
+        col_r.setSpacing(4)
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("Chờ giữa 2 lần E:"))
+        r2.addStretch()
+        self.vsb_cd_lbl = QLabel(f"{self.vsb_cfg['cooldown']:.1f}s")
+        self.vsb_cd_lbl.setObjectName("ValuePill")
+        r2.addWidget(self.vsb_cd_lbl)
+        col_r.addLayout(r2)
+
+        self.vsb_cd_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vsb_cd_slider.setRange(3, 100)
+        self.vsb_cd_slider.setValue(int(round(self.vsb_cfg["cooldown"] * 10)))
+        self.vsb_cd_slider.valueChanged.connect(self._vsb_on_cd)
+        col_r.addWidget(self.vsb_cd_slider)
+        sl_row.addLayout(col_r, 1)
+        lay.addWidget(sl_card)
+
+        cb_card = QFrame()
+        cb_card.setObjectName("SubRowCard")
+        cb_lay = QVBoxLayout(cb_card)
+        cb_lay.setContentsMargins(10, 4, 10, 4)
+        cb_lay.setSpacing(2)
+
+        self.vsb_auto_mg_cb = CyberCheckBox("Tự giải minigame vòng tròn sau khi ấn E")
+        self.vsb_auto_mg_cb.setChecked(bool(self.vsb_cfg["auto_minigame"]))
+        self.vsb_auto_mg_cb.toggled.connect(self._vsb_save_checks)
+        self._scalable_checkboxes.append(self.vsb_auto_mg_cb)
+        cb_lay.addWidget(self.vsb_auto_mg_cb)
+
+        self.vsb_once_cb = CyberCheckBox("Chỉ ấn E 1 lần mỗi khi hiện chữ")
+        self.vsb_once_cb.setChecked(bool(self.vsb_cfg["once_per_appear"]))
+        self.vsb_once_cb.toggled.connect(self._vsb_save_checks)
+        self._scalable_checkboxes.append(self.vsb_once_cb)
+        cb_lay.addWidget(self.vsb_once_cb)
+
+        self.vsb_multi_cb = CyberCheckBox("Quét đa tỷ lệ (nếu khác độ phân giải)")
+        self.vsb_multi_cb.setChecked(bool(self.vsb_cfg["multi_scale"]))
+        self.vsb_multi_cb.toggled.connect(self._vsb_save_checks)
+        self._scalable_checkboxes.append(self.vsb_multi_cb)
+        cb_lay.addWidget(self.vsb_multi_cb)
+        lay.addWidget(cb_card)
+        lay.addStretch()
+
+        self.panel_indices["vat_sua_bo"] = self.settings_stack.addWidget(self._wrap_scroll(inner))
+
+    # ---------- PANEL 3: CÂU CÁ ----------
+    def _build_panel_cau_ca(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 4, 2)
+        lay.setSpacing(8)
+
+        cfg_card = QFrame()
+        cfg_card.setObjectName("SubRowCard")
+        cl = QVBoxLayout(cfg_card)
+        cl.setContentsMargins(10, 8, 10, 8)
+        cl.setSpacing(8)
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(6)
+        r1.addWidget(QLabel("CONFIRM (X, Y):"))
+        self.cc_cx_edit = QLineEdit("1090")
+        self.cc_cy_edit = QLineEdit("645")
+        r1.addWidget(self.cc_cx_edit)
+        r1.addWidget(self.cc_cy_edit)
+
+        apply_btn = QPushButton("Áp dụng")
+        apply_btn.setObjectName("CyberActionBtn")
+        apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        apply_btn.clicked.connect(self._cc_apply_settings)
+        self._scalable_action_btns.append((apply_btn, 30))
+        r1.addWidget(apply_btn)
+
+        def_btn = QPushButton("Mặc định")
+        def_btn.setObjectName("CyberSubBtn")
+        def_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        def_btn.clicked.connect(self._cc_reset_defaults)
+        self._scalable_action_btns.append((def_btn, 30))
+        r1.addWidget(def_btn)
+        r1.addStretch()
+        cl.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self.cc_roi_lbl = QLabel("Vùng hồ (ROI): (1186, 396) → (1500, 689)")
+        self.cc_roi_lbl.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        r2.addWidget(self.cc_roi_lbl)
+        r2.addStretch()
+        roi_btn = QPushButton("Kéo chọn vùng hồ")
+        roi_btn.setObjectName("CyberSubBtn")
+        roi_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        roi_btn.clicked.connect(self._cc_select_roi)
+        self._scalable_action_btns.append((roi_btn, 28))
+        r2.addWidget(roi_btn)
+        cl.addLayout(r2)
+        lay.addWidget(cfg_card)
+
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl = QVBoxLayout(sl_card)
+        sl.setContentsMargins(10, 8, 10, 8)
+        sl.setSpacing(5)
+        wt = QHBoxLayout()
+        wt.addWidget(QLabel("Nghỉ giữa các chu kỳ câu:"))
+        wt.addStretch()
+        self.cc_wait_val = QLabel("3.0s")
+        self.cc_wait_val.setObjectName("ValuePill")
+        wt.addWidget(self.cc_wait_val)
+        sl.addLayout(wt)
+
+        self.cc_wait_slider = QSlider(Qt.Orientation.Horizontal)
+        self.cc_wait_slider.setRange(5, 100)
+        self.cc_wait_slider.setValue(30)
+        self.cc_wait_slider.valueChanged.connect(self._cc_on_wait_change)
+        sl.addWidget(self.cc_wait_slider)
+        lay.addWidget(sl_card)
+
+        info = QFrame()
+        info.setObjectName("InfoBox")
+        il = QHBoxLayout(info)
+        il.setContentsMargins(10, 8, 10, 8)
+        il.setSpacing(8)
+        self.cc_info_ico = QLabel()
+        il.addWidget(self.cc_info_ico, 0, Qt.AlignmentFlag.AlignTop)
+        self.cc_info_txt = QLabel(
+            "• Bước 1: Nhấn phím 4 để bắt đầu câu.\n"
+            "• Bước 2: Chờ 1s -> Click nút CONFIRM.\n"
+            "• Bước 3: Chờ hồ nước xuất hiện -> Tự di chuột bám cá 2 lượt rồi lặp lại."
+        )
+        self.cc_info_txt.setWordWrap(True)
+        il.addWidget(self.cc_info_txt, 1)
+        lay.addWidget(info)
+        lay.addStretch()
+
+        self.panel_indices["cau_ca"] = self.settings_stack.addWidget(self._wrap_scroll(page))
+
+    # ---------- PANEL 4: ĐẤM BỐC ----------
+    def _build_panel_dam_boc(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 4, 2)
+        lay.setSpacing(10)
+
+        info = QFrame()
+        info.setObjectName("InfoBox")
+        il = QHBoxLayout(info)
+        il.setContentsMargins(12, 10, 12, 10)
+        il.setSpacing(8)
+        self.db_info_ico = QLabel()
+        il.addWidget(self.db_info_ico, 0, Qt.AlignmentFlag.AlignTop)
+        self.db_info_txt = QLabel(
+            "Luồng hoạt động tự động (Tốc độ quét 1ms bằng SendInput):\n"
+            "• Thấy nút 'Bắt đầu' (thanh hồng dài) → Tự động click.\n"
+            "• Ô Q hoặc D sáng hồng → Bấm ngay phím tương ứng không độ trễ.\n"
+            "• Hết hiệp thấy nút 'Tập tiếp' → Tự click để lặp lại vô hạn.\n"
+            "• Lưu ý: Mở bảng BAO ĐẤM ở chế độ Borderless / Windowed rồi bấm F3."
+        )
+        self.db_info_txt.setWordWrap(True)
+        il.addWidget(self.db_info_txt, 1)
+        lay.addWidget(info)
+
+        br = QHBoxLayout()
+        dbg_btn = QPushButton("  Chụp ảnh Debug vùng quét Đấm Bốc (F9)")
+        dbg_btn.setObjectName("CyberActionBtn")
+        dbg_btn.setIcon(QIcon(make_ui_pixmap("doc", "#c4b5fd", 15)))
+        dbg_btn.setIconSize(QSize(14, 14))
+        dbg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dbg_btn.clicked.connect(self._damboc_debug_capture)
+        self._scalable_action_btns.append((dbg_btn, 34))
+        br.addWidget(dbg_btn)
+        br.addStretch()
+        lay.addLayout(br)
+        lay.addStretch()
+
+        self.panel_indices["dam_boc"] = self.settings_stack.addWidget(self._wrap_scroll(page))
+
+    # ---------- PANEL 5: MỞ RÁC (AUTO E) ----------
+    def _build_panel_mo_rac(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 4, 2)
+        lay.setSpacing(8)
+
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl = QVBoxLayout(sl_card)
+        sl.setContentsMargins(10, 8, 10, 8)
+        sl.setSpacing(6)
+
+        rt = QHBoxLayout()
+        self.mr_bolt_ico = QLabel()
+        rt.addWidget(self.mr_bolt_ico)
+        rt.addWidget(QLabel("Chu kỳ nhấn phím E (giây):"))
+        rt.addStretch()
+        self.mr_interval_val = QLabel("5.0s")
+        self.mr_interval_val.setObjectName("ValuePill")
+        rt.addWidget(self.mr_interval_val)
+        sl.addLayout(rt)
+
+        self.mr_interval_slider = QSlider(Qt.Orientation.Horizontal)
+        self.mr_interval_slider.setRange(10, 150)
+        self.mr_interval_slider.setValue(50)
+        self.mr_interval_slider.valueChanged.connect(self._mr_on_interval_change)
+        sl.addWidget(self.mr_interval_slider)
+        lay.addWidget(sl_card)
+
+        prog_card = QFrame()
+        prog_card.setObjectName("SubRowCard")
+        pl = QVBoxLayout(prog_card)
+        pl.setContentsMargins(10, 8, 10, 10)
+        pl.setSpacing(6)
+        self.mr_countdown_lbl = QLabel("Đếm ngược lần bấm tiếp theo: --")
+        self.mr_countdown_lbl.setStyleSheet("color: #e2e8ff; font-weight: 700;")
+        pl.addWidget(self.mr_countdown_lbl)
+
+        self.mr_progress = QProgressBar()
+        self.mr_progress.setRange(0, 1000)
+        self.mr_progress.setValue(0)
+        pl.addWidget(self.mr_progress)
+        lay.addWidget(prog_card)
+
+        info = QFrame()
+        info.setObjectName("InfoBox")
+        il = QHBoxLayout(info)
+        il.setContentsMargins(10, 8, 10, 8)
+        il.setSpacing(8)
+        self.mr_info_ico = QLabel()
+        il.addWidget(self.mr_info_ico)
+        self.mr_info_txt = QLabel("• Gửi phím E chuẩn DirectInput (giữ 0.15s) và tự kích hoạt cửa sổ FiveM.")
+        self.mr_info_txt.setWordWrap(True)
+        il.addWidget(self.mr_info_txt, 1)
+        lay.addWidget(info)
+        lay.addStretch()
+
+        self.panel_indices["mo_rac"] = self.settings_stack.addWidget(self._wrap_scroll(page))
+
+    # ================= TURN SWITCHING & F3 TOGGLE =================
+    def _get_meta(self, turn_id: str) -> dict:
+        return next(m for m in TURN_META if m["id"] == turn_id)
+
+    def _select_turn(self, turn_id: str, initial: bool = False):
+        if not initial and turn_id == self.selected_turn_id:
+            return
+
+        if self.active_running_turn_id is not None and self.active_running_turn_id != turn_id:
+            old_meta = self._get_meta(self.active_running_turn_id)
+            self._stop_active_turn(silent=True)
+            self._append_log(f"[HUB] Đã tự động dừng {old_meta['plain_title']} khi chuyển turn.")
+
+        self.selected_turn_id = turn_id
+        meta = self._get_meta(turn_id)
+
+        self._update_header_texts()
+        self.settings_title_lbl.setText(meta["settings_title"])
+        self.settings_stack.setCurrentIndex(self.panel_indices[turn_id])
+
+        self._refresh_run_state_ui()
+        if not initial:
+            self._append_log(f"[HUB] Đã chọn: {meta['plain_title']} -> Nhấn F3 để BẬT/TẮT.")
+
+    def toggle_current_turn(self):
+        if self.is_snipping:
+            return
+        if self.active_running_turn_id == self.selected_turn_id:
+            self._stop_active_turn()
+        else:
+            self._start_selected_turn()
+
+    def _start_selected_turn(self):
+        if self.active_running_turn_id is not None:
+            self._stop_active_turn(silent=True)
+
+        tid = self.selected_turn_id
+        meta = self._get_meta(tid)
+        worker = self.workers[tid]
+
+        ok, err = worker.start()
+        if not ok:
+            self.status_label.setText(f"Lỗi: {err}")
+            self.status_label.setStyleSheet(
+                f"color: #fb7185; font-size: {_px(13, self.ui_scale, 10)}px; font-weight: 700;"
+            )
+            self._append_log(f"[LỖI] {err}")
+            return
+
+        self.active_running_turn_id = tid
+        self._ui_timer.setInterval(50)
+        self._append_log(f"[+] ĐÃ BẬT {meta['plain_title']} (F3 để dừng)")
+        self._refresh_run_state_ui()
+
+    def _stop_active_turn(self, silent: bool = False):
+        if self.active_running_turn_id is None:
+            return
+        tid = self.active_running_turn_id
+        meta = self._get_meta(tid)
+        self.workers[tid].stop()
+        self.active_running_turn_id = None
+        self._ui_timer.setInterval(100)
+        if not silent:
+            self._append_log(f"[-] ĐÃ DỪNG {meta['plain_title']} (Nhấn F3 để chạy lại)")
+        self._refresh_run_state_ui()
+
+    def _refresh_run_state_ui(self):
+        s = self.ui_scale
+        tid = self.selected_turn_id
+        meta = self._get_meta(tid)
+        is_running = self.active_running_turn_id == tid
+        ico_sz = _px(19, s, 14)
+        st_fs = _px(12.8, s, 10)
+
+        for nav_id, btn in self.nav_buttons.items():
+            btn.set_state(selected=(nav_id == tid), running=(nav_id == self.active_running_turn_id))
+
+        self.hero_btn.set_running(is_running)
+        if is_running:
+            self.hero_btn.setText(f"DỪNG {meta['plain_title']}  (F3)")
+            self.status_icon.setPixmap(make_ui_pixmap("target", "#4ade80", ico_sz))
+            self._set_status_if_changed(f"Đang chạy {meta['plain_title']}...", "#4ade80", "Đang hoạt động")
+        else:
+            self.hero_btn.setText(f"BẬT {meta['plain_title']}  (F3)")
+            self.status_icon.setPixmap(make_ui_pixmap("target", "#38bdf8", ico_sz))
+            self._set_status_if_changed("Đang dừng (Nhấn F3 để chạy)", "#eef2ff", "Sẵn sàng")
+
+    # ================= GLOBAL HOTKEY THREAD =================
+    def _hotkey_loop(self):
+        prev_f3 = prev_f4 = prev_f9 = prev_l = prev_r = prev_end = False
+
+        while not self.app_closing.is_set():
+            d3 = bool(user32.GetAsyncKeyState(VK_F3) & 0x8000)
+            if d3 and not prev_f3:
+                self.ui_queue.put(("hotkey_f3",))
+            prev_f3 = d3
+
+            d_end = bool(user32.GetAsyncKeyState(VK_END) & 0x8000)
+            if d_end and not prev_end:
+                self.ui_queue.put(("hotkey_end",))
+            prev_end = d_end
+
+            if self.selected_turn_id == "audition":
+                d4 = bool(user32.GetAsyncKeyState(VK_F4) & 0x8000)
+                if d4 and not prev_f4:
+                    self.ui_queue.put(("aud_f4",))
+                prev_f4 = d4
+
+                dl = bool(user32.GetAsyncKeyState(VK_OEM_4) & 0x8000)
+                if dl and not prev_l:
+                    self.ui_queue.put(("aud_lead_delta", -1.0))
+                prev_l = dl
+
+                dr = bool(user32.GetAsyncKeyState(VK_OEM_6) & 0x8000)
+                if dr and not prev_r:
+                    self.ui_queue.put(("aud_lead_delta", 1.0))
+                prev_r = dr
+
+                d9 = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
+                if d9 and not prev_f9:
+                    self.ui_queue.put(("aud_f9",))
+                prev_f9 = d9
+            elif self.selected_turn_id == "dam_boc":
+                prev_f4 = prev_l = prev_r = False
+                d9 = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
+                if d9 and not prev_f9:
+                    self.ui_queue.put(("damboc_f9",))
+                prev_f9 = d9
+            else:
+                prev_f4 = prev_f9 = prev_l = prev_r = False
+
+            time.sleep(0.025)
+
+    # ================= UI QUEUE DRAIN (COALESCED FOR ZERO LAG) =================
+    def _post_log(self, turn_id: str, msg: str):
+        self.ui_queue.put(("log", turn_id, msg))
+
+    def _post_status(self, turn_id: str, text: str, color: str, detail: str):
+        with self._pending_lock:
+            self._pending_status = (turn_id, text, color, detail)
+
+    def _post_progress(self, turn_id: str, frac: float, remain: float):
+        with self._pending_lock:
+            self._pending_progress = (turn_id, frac, remain)
+
+    def _set_status_if_changed(self, text: str, color: str, detail: str):
+        full_txt = f"Trạng thái: {text}"
+        if full_txt != self._rendered_status_text:
+            self._rendered_status_text = full_txt
+            self.status_label.setText(full_txt)
+        style = f"color: {color}; font-size: {_px(12.8, self.ui_scale, 10)}px; font-weight: 700;"
+        if style != self._rendered_status_style:
+            self._rendered_status_style = style
+            self.status_label.setStyleSheet(style)
+        if detail and detail != self._rendered_detail_text:
+            self._rendered_detail_text = detail
+            self.detail_pill.setText(detail)
+
+    def _drain_ui_queue(self):
+        if self.app_closing.is_set():
+            return
+
+        for _ in range(30):
+            try:
+                item = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            kind = item[0]
+            if kind == "hotkey_f3":
+                self.toggle_current_turn()
+            elif kind == "hotkey_end":
+                if self.active_running_turn_id is not None:
+                    self._append_log("[END] Dừng khẩn cấp turn đang chạy!")
+                    self._stop_active_turn(silent=True)
+            elif kind == "aud_f4":
+                self.aud_limit12_cb.setChecked(not self.aud_limit12_cb.isChecked())
+            elif kind == "aud_lead_delta":
+                delta = item[1]
+                w: AuditionTurnWorker = self.workers["audition"]
+                new_lead = max(-6.0, min(20.0, round(w.space_lead_px + delta, 1)))
+                self.aud_lead_slider.setValue(int(round(new_lead * 10)))
+            elif kind == "aud_f9":
+                self._aud_debug_capture()
+            elif kind == "damboc_f9":
+                self._damboc_debug_capture()
+            elif kind == "log":
+                _, _tid, msg = item
+                self._append_log(msg)
+
+        # Apply only the latest coalesced status & progress (zero redundant repaints)
+        pending_st = None
+        pending_pr = None
+        with self._pending_lock:
+            pending_st = self._pending_status
+            self._pending_status = None
+            pending_pr = self._pending_progress
+            self._pending_progress = None
+
+        if pending_st is not None:
+            tid, text, color, detail = pending_st
+            if tid == self.selected_turn_id and self.active_running_turn_id == tid:
+                self._set_status_if_changed(text, color, detail)
+
+        if pending_pr is not None:
+            tid, frac, remain = pending_pr
+            if tid == "mo_rac":
+                val = int(round(frac * 1000))
+                if self.mr_progress.value() != val:
+                    self.mr_progress.setValue(val)
+                txt = (
+                    f"Đếm ngược lần bấm tiếp theo: {remain:.1f}s"
+                    if self.active_running_turn_id == "mo_rac"
+                    else "Đếm ngược lần bấm tiếp theo: --"
+                )
+                if self.mr_countdown_lbl.text() != txt:
+                    self.mr_countdown_lbl.setText(txt)
+
+        if self.active_running_turn_id is not None:
+            w = self.workers[self.active_running_turn_id]
+            if not w.is_running:
+                self.active_running_turn_id = None
+                self._ui_timer.setInterval(100)
+                self._refresh_run_state_ui()
+
+    def _format_log_html(self, msg: str) -> str:
+        ts = datetime.now().strftime("%H:%M:%S")
+        safe = html.escape(msg)
+
+        replacements = [
+            ("[HUB]", '<span style="color:#38bdf8; font-weight:700;">[HUB]</span>'),
+            ("[+]", '<span style="color:#4ade80; font-weight:700;">[+]</span>'),
+            ("[-]", '<span style="color:#fb923c; font-weight:700;">[-]</span>'),
+            ("[OK]", '<span style="color:#4ade80; font-weight:700;">[OK]</span>'),
+            ("[LỖI]", '<span style="color:#fb7185; font-weight:700;">[LỖI]</span>'),
+            ("[END]", '<span style="color:#f43f5e; font-weight:700;">[END]</span>'),
+            ("[DEBUG]", '<span style="color:#c084fc; font-weight:700;">[DEBUG]</span>'),
+            ("AUTO AUDITION V3", '<span style="color:#a78bfa; font-weight:700;">AUTO AUDITION V3</span>'),
+            ("AUTO VẮT SỮA BÒ [E]", '<span style="color:#4ade80; font-weight:700;">AUTO VẮT SỮA BÒ [E]</span>'),
+            ("AUTO CÂU CÁ V3", '<span style="color:#38bdf8; font-weight:700;">AUTO CÂU CÁ V3</span>'),
+            ("AUTO ĐẤM BỐC", '<span style="color:#f472b6; font-weight:700;">AUTO ĐẤM BỐC</span>'),
+            ("AUTO MỞ RÁC (AUTO E)", '<span style="color:#fbbf24; font-weight:700;">AUTO MỞ RÁC (AUTO E)</span>'),
+        ]
+        for old, new in replacements:
+            safe = safe.replace(html.escape(old), new)
+
+        return f'<span style="color:#7d89b0;">[{ts}]</span>  {safe}'
+
+    def _append_log(self, msg: str):
+        self.log_box.append(self._format_log_html(msg))
+        doc = self.log_box.document()
+        if doc.blockCount() > 220:
+            cursor = self.log_box.textCursor()
+            cursor.movePosition(cursor.MoveOperation.Start)
+            cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.KeepAnchor, 40)
+            cursor.removeSelectedText()
+        sb = self.log_box.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _clear_log(self):
+        self.log_box.clear()
+
+    # ================= SETTINGS CALLBACKS =================
+    def _on_topmost_toggled(self, enabled: bool):
+        self.always_on_top = enabled
+        self.hub_cfg["always_on_top"] = enabled
+        save_hub_settings(self.hub_cfg)
+        self._apply_topmost_flag(enabled, reshow=True)
+
+    # --- Audition ---
+    def _on_aud_lead_change(self, int_val: int):
+        lead = round(int_val / 10.0, 1)
+        w: AuditionTurnWorker = self.workers["audition"]
+        w.space_lead_px = lead
+        self.aud_lead_val.setText(f"{lead:+.1f} px")
+
+    def _on_aud_limit12_toggle(self, enabled: bool):
+        w: AuditionTurnWorker = self.workers["audition"]
+        w.limit_12key_50pct = enabled
+        mode_txt = "BẬT (50% thắng ở >= 12 phím)" if enabled else "TẮT (Thắng 100% mọi cấp)"
+        self._append_log(f"[Audition] Chế độ giới hạn 12 phím: {mode_txt}")
+
+    def _aud_debug_capture(self):
+        w: AuditionTurnWorker = self.workers["audition"]
+        if self.active_running_turn_id == "audition":
+            w.request_debug_capture()
+        else:
+            self._append_log("[Audition] Hãy bật Audition (F3) trước khi chụp ảnh Debug.")
+
+    # --- Vắt Sữa Bò ---
+    def _vsb_current_monitor(self) -> dict:
+        idx = self.vsb_cfg.get("monitor_index", 1)
+        for m_idx, m, _pri in self.monitors:
+            if m_idx == idx:
+                return m
+        return self.monitors[0][1]
+
+    def _vsb_region_btn_text(self) -> str:
+        r = self.vsb_cfg.get("region")
+        return f"Vùng E: {r['width']}x{r['height']}" if r else "Chọn vùng E"
+
+    def _vsb_mg_btn_text(self) -> str:
+        r = self.vsb_cfg.get("minigame_region")
+        return f"Minigame: {r['width']}x{r['height']}" if r else "Minigame: Tự động"
+
+    def _load_vsb_template_preview(self):
+        w: VatSuaBoTurnWorker = self.workers["vat_sua_bo"]
+        bgr = w.reload_template()
+        if bgr is None:
+            self.vsb_tpl_preview.setPixmap(QPixmap())
+            self.vsb_tpl_preview.setText("Chưa có template.png")
+            return
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, width, ch = rgb.shape
+        qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
+        pm = QPixmap.fromImage(qimg).scaled(
+            _px(170, self.ui_scale, 95),
+            _px(32, self.ui_scale, 20),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.vsb_tpl_preview.setText("")
+        self.vsb_tpl_preview.setPixmap(pm)
+
+    def _open_snipper(self, title: str, on_done):
+        self.is_snipping = True
+        self.hide()
+        mon = self._vsb_current_monitor()
+
+        def _finish(region):
+            self.is_snipping = False
+            self._active_snipper = None
+            on_done(region)
+            self.show()
+            self.raise_()
+
+        def _cancel():
+            self.is_snipping = False
+            self._active_snipper = None
+            self.show()
+            self.raise_()
+
+        QTimer.singleShot(
+            140, lambda: setattr(self, "_active_snipper", ScreenSnipper(title, mon, _finish, _cancel))
+        )
+
+    def _vsb_capture_template(self):
+        def _done(region):
+            with create_mss() as sct:
+                shot = sct.grab(region)
+                img = np.array(shot)[:, :, :3]
+                cv2.imwrite(str(TEMPLATE_PATH), img)
+            self._load_vsb_template_preview()
+            self._append_log("[Vắt Sữa Bò] Đã cập nhật mẫu template.png mới.")
+
+        self._open_snipper("Kéo chọn đúng chữ [E] VẮT SỮA BÒ", _done)
+
+    def _vsb_select_region(self):
+        def _done(region):
+            self.vsb_cfg["region"] = region
+            save_config(self.vsb_cfg)
+            self.vsb_region_btn.setText(self._vsb_region_btn_text())
+            self._append_log(f"[Vắt Sữa Bò] Đã đặt vùng quét E: {region}")
+
+        self._open_snipper("Chọn vùng màn hình quét [E]", _done)
+
+    def _vsb_reset_region(self):
+        self.vsb_cfg["region"] = None
+        save_config(self.vsb_cfg)
+        self.vsb_region_btn.setText(self._vsb_region_btn_text())
+
+    def _vsb_select_mg_region(self):
+        def _done(region):
+            self.vsb_cfg["minigame_region"] = region
+            save_config(self.vsb_cfg)
+            self.vsb_mg_btn.setText(self._vsb_mg_btn_text())
+            self._append_log(f"[Vắt Sữa Bò] Đã đặt vùng Minigame: {region}")
+
+        self._open_snipper("Chọn vùng chứa vòng tròn Minigame", _done)
+
+    def _vsb_reset_mg_region(self):
+        self.vsb_cfg["minigame_region"] = None
+        save_config(self.vsb_cfg)
+        self.vsb_mg_btn.setText(self._vsb_mg_btn_text())
+
+    def _vsb_on_monitor_change(self, pos: int):
+        if 0 <= pos < len(self.monitors):
+            self.vsb_cfg["monitor_index"] = self.monitors[pos][0]
+            save_config(self.vsb_cfg)
+
+    def _vsb_on_thresh(self, val: int):
+        self.vsb_cfg["threshold"] = round(val / 100.0, 2)
+        self.vsb_thresh_lbl.setText(f"{self.vsb_cfg['threshold']:.2f}")
+        save_config(self.vsb_cfg)
+
+    def _vsb_on_cd(self, val: int):
+        self.vsb_cfg["cooldown"] = round(val / 10.0, 1)
+        self.vsb_cd_lbl.setText(f"{self.vsb_cfg['cooldown']:.1f}s")
+        save_config(self.vsb_cfg)
+
+    def _vsb_save_checks(self):
+        self.vsb_cfg["auto_minigame"] = self.vsb_auto_mg_cb.isChecked()
+        self.vsb_cfg["once_per_appear"] = self.vsb_once_cb.isChecked()
+        self.vsb_cfg["multi_scale"] = self.vsb_multi_cb.isChecked()
+        save_config(self.vsb_cfg)
+
+    # --- Câu Cá ---
+    def _cc_apply_settings(self):
+        w: CauCaTurnWorker = self.workers["cau_ca"]
+        try:
+            w.confirm_x = int(self.cc_cx_edit.text().strip())
+            w.confirm_y = int(self.cc_cy_edit.text().strip())
+            self._append_log(f"[Câu Cá] Đã cập nhật nút Confirm: ({w.confirm_x}, {w.confirm_y})")
+        except ValueError:
+            self._append_log("[LỖI] Tọa độ X/Y không hợp lệ, vui lòng nhập số nguyên!")
+
+    def _cc_reset_defaults(self):
+        w: CauCaTurnWorker = self.workers["cau_ca"]
+        w.confirm_x, w.confirm_y = 1090, 645
+        w.roi_left, w.roi_top, w.roi_right, w.roi_bottom = 1186, 396, 1500, 689
+        w.wait_between_cycles = 3.0
+        self.cc_cx_edit.setText("1090")
+        self.cc_cy_edit.setText("645")
+        self.cc_wait_slider.setValue(30)
+        self.cc_roi_lbl.setText("Vùng hồ (ROI): (1186, 396) → (1500, 689)")
+        self._append_log("[Câu Cá] Đã đặt lại tọa độ mặc định V3.")
+
+    def _cc_select_roi(self):
+        w: CauCaTurnWorker = self.workers["cau_ca"]
+
+        def _done(region):
+            w.roi_left = region["left"]
+            w.roi_top = region["top"]
+            w.roi_right = region["left"] + region["width"]
+            w.roi_bottom = region["top"] + region["height"]
+            self.cc_roi_lbl.setText(
+                f"Vùng hồ (ROI): ({w.roi_left}, {w.roi_top}) → ({w.roi_right}, {w.roi_bottom})"
+            )
+            self._append_log(
+                f"[Câu Cá] Đã cập nhật vùng hồ nước: ({w.roi_left}, {w.roi_top}) -> ({w.roi_right}, {w.roi_bottom})"
+            )
+
+        self._open_snipper("Kéo chọn vùng hồ nước minigame Câu Cá", _done)
+
+    def _cc_on_wait_change(self, val: int):
+        w: CauCaTurnWorker = self.workers["cau_ca"]
+        w.wait_between_cycles = round(val / 10.0, 1)
+        self.cc_wait_val.setText(f"{w.wait_between_cycles:.1f}s")
+
+    # --- Đấm Bốc ---
+    def _damboc_debug_capture(self):
+        w: DamBocTurnWorker = self.workers["dam_boc"]
+        if self.active_running_turn_id == "dam_boc":
+            w.request_debug_capture()
+        else:
+            self._append_log("[Đấm Bốc] Hãy bật Đấm Bốc (F3) trước khi chụp ảnh Debug.")
+
+    # --- Mở Rác ---
+    def _mr_on_interval_change(self, val: int):
+        w: MoRacTurnWorker = self.workers["mo_rac"]
+        w.interval_seconds = round(val / 10.0, 1)
+        self.mr_interval_val.setText(f"{w.interval_seconds:.1f}s")
+
+    # ================= CLEAN SHUTDOWN =================
+    def closeEvent(self, event):
+        self.app_closing.set()
+        self._ui_timer.stop()
+        self._stop_active_turn(silent=True)
+        event.accept()
+
+
+def main():
+    if not is_admin() and "--no-admin" not in sys.argv:
+        # Dùng pythonw.exe khi xin quyền Admin để KHÔNG mở cửa sổ đen cmd/python
+        py_dir = os.path.dirname(sys.executable)
+        pyw = os.path.join(py_dir, "pythonw.exe")
+        exe = pyw if os.path.exists(pyw) else sys.executable
+        params = " ".join(f'"{a}"' for a in [os.path.abspath(__file__)] + sys.argv[1:])
+        r = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            exe,
+            params,
+            os.path.dirname(os.path.abspath(__file__)),
+            0,  # SW_HIDE console if any
+        )
+        if r > 32:
+            sys.exit(0)
+
+    try:
+        # Dùng PassThrough để màn phụ 125% không bị Qt làm tròn/phóng to sai tỉ lệ
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+        app = QApplication(sys.argv)
+        app.setFont(QFont("Segoe UI", 10))
+        win = MapTurnHubWindow()
+        win.show()
+        sys.exit(app.exec())
+    except Exception:
+        import traceback
+        crash_file = Path(__file__).resolve().parent / "hub_crash.log"
+        crash_file.write_text(traceback.format_exc(), encoding="utf-8")
+        raise
+
+
+if __name__ == "__main__":
+    main()

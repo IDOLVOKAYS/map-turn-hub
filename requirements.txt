@@ -1,0 +1,9 @@
+PySide6
+opencv-python
+numpy
+mss
+pydirectinput
+pyautogui
+Pillow
+customtkinter
+keyboard
