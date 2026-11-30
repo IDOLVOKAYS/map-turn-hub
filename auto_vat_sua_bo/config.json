@@ -1,0 +1,23 @@
+{
+  "threshold": 0.72,
+  "cooldown": 0.3,
+  "scan_interval": 0.08,
+  "once_per_appear": true,
+  "multi_scale": false,
+  "auto_minigame": true,
+  "minigame_wait_timeout": 15.0,
+  "always_on_top": true,
+  "monitor_index": 2,
+  "region": {
+    "left": 1556,
+    "top": 443,
+    "width": 363,
+    "height": 180
+  },
+  "minigame_region": {
+    "left": 820,
+    "top": 526,
+    "width": 254,
+    "height": 257
+  }
+}
