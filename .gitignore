@@ -5,6 +5,7 @@ __pycache__/
 
 # Debug captures & crash logs
 *_debug.png
+last_scan_check.png
 debug_output/
 hub_crash.log
 push_github.bat

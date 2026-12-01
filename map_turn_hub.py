@@ -58,6 +58,7 @@ from hub_core.cyber_widgets import (
 from hub_core.turn_audition import AuditionTurnWorker
 from hub_core.turn_cau_ca import CauCaTurnWorker
 from hub_core.turn_chat_cay import (
+    SCAN_CHECK_PATH as CCAY_SCAN_CHECK_PATH,
     TEMPLATE_PATH as CCAY_TEMPLATE_PATH,
     ChatCayTurnWorker,
     get_chat_cay_monitor,
@@ -547,6 +548,9 @@ class MapTurnHubWindow(QMainWindow):
         self.app_closing = threading.Event()
         self.is_snipping = False
         self._active_snipper: ScreenSnipper | None = None
+        self._active_snippers: list[ScreenSnipper] = []
+        self._ccay_last_scan_bgr: np.ndarray | None = None
+        self._ccay_last_scan_info: str = ""
 
         # Settings (ui_scale = physical scale user chose, e.g. 0.80 = 80%)
         self.hub_cfg = load_hub_settings()
@@ -602,6 +606,7 @@ class MapTurnHubWindow(QMainWindow):
                 on_hide_ui=lambda: self.ui_queue.put(("ui_hide",)),
                 on_show_ui=lambda: self.ui_queue.put(("ui_show",)),
                 get_hub_hwnd=lambda: int(self.winId()),
+                on_scan_preview=lambda img, info: self.ui_queue.put(("ccay_scan_preview", img, info)),
             ),
         }
 
@@ -915,6 +920,8 @@ class MapTurnHubWindow(QMainWindow):
         # Keep template previews crisp
         self._load_vsb_template_preview()
         self._load_ccay_template_preview()
+        if self._ccay_last_scan_bgr is not None:
+            self._ccay_update_scan_thumb(self._ccay_last_scan_bgr, self._ccay_last_scan_info)
 
         # Minimum size always allows shrinking cleanly across 100% and 125% monitors
         self.setMinimumSize(int(round(BASE_W * 0.54)), int(round(BASE_H * 0.54)))
@@ -1738,51 +1745,94 @@ class MapTurnHubWindow(QMainWindow):
         inner = QWidget()
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(0, 2, 4, 2)
-        lay.setSpacing(7)
+        lay.setSpacing(6)
 
         tpl_card = QFrame()
         tpl_card.setObjectName("SubRowCard")
         tc_lay = QVBoxLayout(tpl_card)
-        tc_lay.setContentsMargins(10, 7, 10, 8)
-        tc_lay.setSpacing(6)
+        tc_lay.setContentsMargins(10, 6, 10, 7)
+        tc_lay.setSpacing(5)
 
+        # Hàng 1: Mẫu [E] + trạng thái mẫu phụ
         tr = QHBoxLayout()
-        t_lbl = QLabel("Mẫu [E] CHẶT CÂY:")
+        tr.setSpacing(6)
+        t_lbl = QLabel("Mẫu [E]:")
         t_lbl.setStyleSheet("font-weight: 700; color: #e2e8ff;")
         tr.addWidget(t_lbl)
+        self.ccay_tpl_preview = QLabel("Chưa có")
+        self.ccay_tpl_preview.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid #353e78; border-radius: 6px; padding: 2px 5px;"
+        )
+        tr.addWidget(self.ccay_tpl_preview)
+        tr.addStretch()
         self.ccay_tpl_status = QLabel("")
         self.ccay_tpl_status.setObjectName("ValuePill")
         tr.addWidget(self.ccay_tpl_status)
-        tr.addStretch()
-        self.ccay_tpl_preview = QLabel("Chưa có mẫu")
-        self.ccay_tpl_preview.setStyleSheet(
-            "background: #0b0e1c; border: 1px solid rgba(110,124,225,0.35); border-radius: 6px; padding: 2px 6px;"
-        )
-        tr.addWidget(self.ccay_tpl_preview)
         tc_lay.addLayout(tr)
 
+        # Hàng 2: Ảnh vùng quét kiểm tra thực tế (tự chụp khi bật F3 hoặc bấm Chụp thử)
+        sr = QHBoxLayout()
+        sr.setSpacing(6)
+        chk_lbl = QLabel("Ảnh quét:")
+        chk_lbl.setStyleSheet("font-weight: 700; color: #7dd3fc;")
+        sr.addWidget(chk_lbl)
+
+        self.ccay_scan_thumb = QLabel("Chưa chụp")
+        self.ccay_scan_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ccay_scan_thumb.setToolTip("Bấm vào đây để mở ảnh toàn màn hình có vẽ khung xanh vùng quét")
+        self.ccay_scan_thumb.mousePressEvent = lambda _ev: self._ccay_open_scan_check()
+        self.ccay_scan_thumb.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid #22c55e; border-radius: 6px; padding: 2px 6px; color: #86efac;"
+        )
+        sr.addWidget(self.ccay_scan_thumb)
+
+        self.ccay_scan_info = QLabel("Bật F3 tự chụp")
+        self.ccay_scan_info.setObjectName("ValuePill")
+        sr.addWidget(self.ccay_scan_info)
+        sr.addStretch()
+
+        snap_test_btn = QPushButton("Chụp thử")
+        snap_test_btn.setObjectName("CyberSubBtn")
+        snap_test_btn.setToolTip("Chụp ngay 1 tấm để kiểm tra đang quét màn hình nào & chỗ nào")
+        snap_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        snap_test_btn.clicked.connect(self._ccay_snap_test)
+        self._scalable_action_btns.append((snap_test_btn, 26))
+        sr.addWidget(snap_test_btn)
+
+        open_chk_btn = QPushButton("Xem ảnh lớn")
+        open_chk_btn.setObjectName("CyberActionBtn")
+        open_chk_btn.setToolTip("Mở tấm ảnh toàn màn hình có vẽ khung xanh vùng quét [E]")
+        open_chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_chk_btn.clicked.connect(self._ccay_open_scan_check)
+        self._scalable_action_btns.append((open_chk_btn, 26))
+        sr.addWidget(open_chk_btn)
+        tc_lay.addLayout(sr)
+
+        # Hàng 3: Chụp mẫu E + Chọn vùng quét E (trên mọi màn hình) + Đặt lại
         br = QHBoxLayout()
         br.setSpacing(6)
         cap_btn = QPushButton("Chụp mẫu E")
         cap_btn.setObjectName("CyberActionBtn")
         cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cap_btn.clicked.connect(self._ccay_capture_template)
-        self._scalable_action_btns.append((cap_btn, 30))
+        self._scalable_action_btns.append((cap_btn, 28))
         br.addWidget(cap_btn, 1)
 
         self.ccay_region_btn = QPushButton(self._ccay_region_btn_text())
         self.ccay_region_btn.setObjectName("CyberSubBtn")
+        self.ccay_region_btn.setToolTip("Kéo chọn vùng quét [E] trực tiếp trên bất kỳ màn hình nào")
         self.ccay_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ccay_region_btn.clicked.connect(self._ccay_select_region)
-        self._scalable_action_btns.append((self.ccay_region_btn, 30))
+        self._scalable_action_btns.append((self.ccay_region_btn, 28))
         br.addWidget(self.ccay_region_btn, 1)
 
         rst_reg = QPushButton("↺")
         rst_reg.setObjectName("CyberSubBtn")
         rst_reg.setFixedWidth(30)
+        rst_reg.setToolTip("Đặt lại vùng quét mặc định bên phải màn hình")
         rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
         rst_reg.clicked.connect(self._ccay_reset_region)
-        self._scalable_action_btns.append((rst_reg, 30))
+        self._scalable_action_btns.append((rst_reg, 28))
         br.addWidget(rst_reg)
         tc_lay.addLayout(br)
 
@@ -2072,6 +2122,9 @@ class MapTurnHubWindow(QMainWindow):
                 self._damboc_debug_capture()
             elif kind == "ccay_f10":
                 self._ccay_test_drop()
+            elif kind == "ccay_scan_preview":
+                _, roi_bgr, info_txt = item
+                self._ccay_update_scan_thumb(roi_bgr, info_txt)
             elif kind == "ui_hide":
                 self.hide()
             elif kind == "ui_show":
@@ -2363,7 +2416,54 @@ class MapTurnHubWindow(QMainWindow):
 
     def _ccay_region_btn_text(self) -> str:
         r = self.ccay_cfg.get("region")
-        return f"Vùng E: {r['width']}x{r['height']}" if r else "Vùng mặc định (Phải)"
+        if r:
+            m_idx = int(self.ccay_cfg.get("monitor_idx", 0) or 0)
+            m_tag = f" Màn {m_idx}" if m_idx > 0 else ""
+            return f"Vùng E: {r['width']}x{r['height']}{m_tag}"
+        return "Chọn vùng quét E (Mặc định phải)"
+
+    def _ccay_update_scan_thumb(self, roi_bgr: np.ndarray, info_txt: str = ""):
+        if roi_bgr is None or roi_bgr.size == 0:
+            return
+        self._ccay_last_scan_bgr = roi_bgr
+        self._ccay_last_scan_info = info_txt
+        rgb = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2RGB)
+        h, width, ch = rgb.shape
+        qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
+        pm = QPixmap.fromImage(qimg).scaled(
+            _px(108, self.ui_scale, 64),
+            _px(28, self.ui_scale, 18),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.ccay_scan_thumb.setText("")
+        self.ccay_scan_thumb.setPixmap(pm)
+        if info_txt:
+            self.ccay_scan_info.setText(info_txt)
+            self.ccay_scan_thumb.setToolTip(f"{info_txt} — Bấm để mở ảnh toàn màn hình!")
+
+    def _ccay_snap_test(self):
+        w: ChatCayTurnWorker = self.workers["chat_cay"]
+        threading.Thread(target=w.capture_scan_preview, daemon=True).start()
+
+    def _ccay_open_scan_check(self):
+        if CCAY_SCAN_CHECK_PATH.exists():
+            try:
+                os.startfile(str(CCAY_SCAN_CHECK_PATH))
+            except Exception as exc:
+                self._append_log(f"[!] Không mở được ảnh kiểm tra: {exc}")
+        else:
+            self._append_log("[Chặt Cây] Chưa có ảnh kiểm tra -> đang chụp ngay cho bạn...")
+            w: ChatCayTurnWorker = self.workers["chat_cay"]
+
+            def _snap_and_open():
+                if w.capture_scan_preview() is not None and CCAY_SCAN_CHECK_PATH.exists():
+                    try:
+                        os.startfile(str(CCAY_SCAN_CHECK_PATH))
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_snap_and_open, daemon=True).start()
 
     def _load_ccay_template_preview(self):
         w: ChatCayTurnWorker = self.workers["chat_cay"]
@@ -2385,51 +2485,101 @@ class MapTurnHubWindow(QMainWindow):
         self.ccay_tpl_preview.setText("")
         self.ccay_tpl_preview.setPixmap(pm)
 
-    def _open_snipper_on_mon(self, title: str, mon: dict, on_done):
+    def _open_snipper_all_monitors(self, title: str, on_done):
+        """Mở khung kéo chọn đồng thời trên TẤT CẢ các màn hình để người dùng kéo trực tiếp trên màn game."""
         self.is_snipping = True
         self.hide()
+        finished = False
 
-        def _finish(region):
-            self.is_snipping = False
-            self._active_snipper = None
-            on_done(region)
-            self.show()
-            self.raise_()
+        def _close_all():
+            for sn in list(self._active_snippers):
+                try:
+                    sn.close()
+                except Exception:
+                    pass
+            self._active_snippers.clear()
+
+        def _make_finish(mon_idx: int):
+            def _finish(region):
+                nonlocal finished
+                if finished:
+                    return
+                finished = True
+                self.is_snipping = False
+                _close_all()
+                on_done(region, mon_idx)
+                self.show()
+                self.raise_()
+
+            return _finish
 
         def _cancel():
+            nonlocal finished
+            if finished:
+                return
+            finished = True
             self.is_snipping = False
-            self._active_snipper = None
+            _close_all()
             self.show()
             self.raise_()
 
-        QTimer.singleShot(
-            140, lambda: setattr(self, "_active_snipper", ScreenSnipper(title, mon, _finish, _cancel))
-        )
+        def _spawn():
+            mons_sorted = sorted(self.monitors, key=lambda item: (item[1]["left"], item[1]["top"]))
+            rank_by_idx = {idx: rank for rank, (idx, _m, _p) in enumerate(mons_sorted)}
+            if not self.monitors:
+                mon = self._ccay_current_monitor()
+                self._active_snippers = [ScreenSnipper(title, mon, _make_finish(1), _cancel)]
+                return
+            self._active_snippers = []
+            for idx, m, _pri in self.monitors:
+                m_copy = {**m, "_spatial_rank": rank_by_idx.get(idx, 0)}
+                sn = ScreenSnipper(f"[Màn {idx}] {title}", m_copy, _make_finish(idx), _cancel)
+                self._active_snippers.append(sn)
+
+        QTimer.singleShot(140, _spawn)
+
+    def _ccay_sync_monitor_combo(self, mon_idx: int):
+        if 0 <= mon_idx < self.ccay_mon_combo.count():
+            self.ccay_mon_combo.blockSignals(True)
+            self.ccay_mon_combo.setCurrentIndex(mon_idx)
+            self.ccay_mon_combo.blockSignals(False)
 
     def _ccay_capture_template(self):
-        def _done(region):
+        def _done(region, mon_idx: int):
             with create_mss() as sct:
                 shot = sct.grab(region)
                 img = np.array(shot)[:, :, :3]
                 cv2.imwrite(str(CCAY_TEMPLATE_PATH), img)
+            self.ccay_cfg["monitor_idx"] = mon_idx
+            save_chat_cay_config(self.ccay_cfg)
+            self._ccay_sync_monitor_combo(mon_idx)
             self._load_ccay_template_preview()
-            self._append_log("[Chặt Cây] Đã cập nhật mẫu template.png mới.")
+            self._append_log(f"[Chặt Cây] Đã cập nhật mẫu template.png từ Màn {mon_idx}.")
+            self._ccay_snap_test()
 
-        self._open_snipper_on_mon("Kéo chọn sát chữ [E] CHẶT CÂY", self._ccay_current_monitor(), _done)
+        self._open_snipper_all_monitors("Kéo chọn sát chữ [E] CHẶT CÂY", _done)
 
     def _ccay_select_region(self):
-        def _done(region):
+        def _done(region, mon_idx: int):
+            self.ccay_cfg["monitor_idx"] = mon_idx
             self.ccay_cfg["region"] = region
             save_chat_cay_config(self.ccay_cfg)
+            self._ccay_sync_monitor_combo(mon_idx)
             self.ccay_region_btn.setText(self._ccay_region_btn_text())
-            self._append_log(f"[Chặt Cây] Đã đặt vùng quét E: {region}")
+            self._append_log(
+                f"[Chặt Cây] Đã chọn vùng quét E trên Màn {mon_idx}: "
+                f"{region['width']}x{region['height']} tại ({region['left']}, {region['top']})"
+            )
+            self._ccay_snap_test()
 
-        self._open_snipper_on_mon("Chọn vùng chứa chữ [E] CHẶT CÂY", self._ccay_current_monitor(), _done)
+        self._open_snipper_all_monitors("Chọn vùng chứa chữ [E] CHẶT CÂY", _done)
 
     def _ccay_reset_region(self):
         self.ccay_cfg["region"] = None
         save_chat_cay_config(self.ccay_cfg)
         self.ccay_region_btn.setText(self._ccay_region_btn_text())
+        self._append_log("[Chặt Cây] Đã đặt lại vùng quét E về mặc định bên phải màn hình.")
+        self._ccay_snap_test()
 
     def _ccay_on_monitor_change(self, pos: int):
         self.ccay_cfg["monitor_idx"] = max(0, int(pos))
@@ -2440,6 +2590,7 @@ class MapTurnHubWindow(QMainWindow):
         self._append_log(
             f"[Chặt Cây] Đổi sang {self.ccay_mon_labels[pos]} ({mon['width']}x{mon['height']} tại x={mon['left']})"
         )
+        self._ccay_snap_test()
 
     def _ccay_on_thresh(self, val: int):
         self.ccay_cfg["threshold"] = round(val / 100.0, 2)
