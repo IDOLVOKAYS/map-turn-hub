@@ -27,6 +27,7 @@ kernel32 = ctypes.windll.kernel32
 VK_F3 = 0x72
 VK_F4 = 0x73
 VK_F9 = 0x78
+VK_F10 = 0x79
 VK_OEM_4 = 0xDB  # '['
 VK_OEM_6 = 0xDD  # ']'
 VK_END = 0x23
