@@ -60,6 +60,7 @@ from hub_core.turn_cau_ca import CauCaTurnWorker
 from hub_core.turn_chat_cay import (
     TEMPLATE_PATH as CCAY_TEMPLATE_PATH,
     ChatCayTurnWorker,
+    get_chat_cay_monitor,
     load_chat_cay_config,
     save_chat_cay_config,
 )
@@ -77,6 +78,7 @@ from hub_core.win32_utils import (
     VK_F3,
     VK_F4,
     VK_F9,
+    VK_F10,
     VK_OEM_4,
     VK_OEM_6,
     create_mss,
@@ -561,9 +563,6 @@ class MapTurnHubWindow(QMainWindow):
         if self.vsb_cfg.get("monitor_index") is None and self.monitors:
             self.vsb_cfg["monitor_index"] = primary_idx
             save_config(self.vsb_cfg)
-        if self.ccay_cfg.get("monitor_index") is None and self.monitors:
-            self.ccay_cfg["monitor_index"] = primary_idx
-            save_chat_cay_config(self.ccay_cfg)
 
         # Default OFF so Windows 11 keeps FiveM in hardware DirectFlip mode (zero game FPS drop)
         self.always_on_top = bool(self.hub_cfg.get("always_on_top", False))
@@ -602,6 +601,7 @@ class MapTurnHubWindow(QMainWindow):
                 cfg=self.ccay_cfg,
                 on_hide_ui=lambda: self.ui_queue.put(("ui_hide",)),
                 on_show_ui=lambda: self.ui_queue.put(("ui_show",)),
+                get_hub_hwnd=lambda: int(self.winId()),
             ),
         }
 
@@ -1789,15 +1789,16 @@ class MapTurnHubWindow(QMainWindow):
         mr = QHBoxLayout()
         mr.setSpacing(6)
         mr.addWidget(QLabel("Màn hình:"))
+        self.ccay_mon_labels = ["Tự động (theo FiveM / Màn chính)"] + self.monitor_labels
         self.ccay_mon_combo = QComboBox()
-        self.ccay_mon_combo.addItems(self.monitor_labels)
-        cur_idx = self.ccay_cfg.get("monitor_index", 1)
-        cur_pos = next((i for i, (idx, _m, _p) in enumerate(self.monitors) if idx == cur_idx), 0)
+        self.ccay_mon_combo.addItems(self.ccay_mon_labels)
+        cur_idx = int(self.ccay_cfg.get("monitor_idx", 0) or 0)
+        cur_pos = cur_idx if 0 <= cur_idx < len(self.ccay_mon_labels) else 0
         self.ccay_mon_combo.setCurrentIndex(cur_pos)
         self.ccay_mon_combo.currentIndexChanged.connect(self._ccay_on_monitor_change)
         mr.addWidget(self.ccay_mon_combo, 1)
 
-        test_drop_btn = QPushButton("Test Vứt Gỗ (F4)")
+        test_drop_btn = QPushButton("Test Vứt Gỗ (F10)")
         test_drop_btn.setObjectName("CyberActionBtn")
         test_drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         test_drop_btn.clicked.connect(self._ccay_test_drop)
@@ -1965,7 +1966,7 @@ class MapTurnHubWindow(QMainWindow):
 
     # ================= GLOBAL HOTKEY THREAD =================
     def _hotkey_loop(self):
-        prev_f3 = prev_f4 = prev_f9 = prev_l = prev_r = prev_end = False
+        prev_f3 = prev_f4 = prev_f9 = prev_f10 = prev_l = prev_r = prev_end = False
 
         while not self.app_closing.is_set():
             d3 = bool(user32.GetAsyncKeyState(VK_F3) & 0x8000)
@@ -1979,6 +1980,7 @@ class MapTurnHubWindow(QMainWindow):
             prev_end = d_end
 
             if self.selected_turn_id == "audition":
+                prev_f10 = False
                 d4 = bool(user32.GetAsyncKeyState(VK_F4) & 0x8000)
                 if d4 and not prev_f4:
                     self.ui_queue.put(("aud_f4",))
@@ -1999,19 +2001,19 @@ class MapTurnHubWindow(QMainWindow):
                     self.ui_queue.put(("aud_f9",))
                 prev_f9 = d9
             elif self.selected_turn_id == "dam_boc":
-                prev_f4 = prev_l = prev_r = False
+                prev_f4 = prev_f10 = prev_l = prev_r = False
                 d9 = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
                 if d9 and not prev_f9:
                     self.ui_queue.put(("damboc_f9",))
                 prev_f9 = d9
             elif self.selected_turn_id == "chat_cay":
-                prev_f9 = prev_l = prev_r = False
-                d4 = bool(user32.GetAsyncKeyState(VK_F4) & 0x8000)
-                if d4 and not prev_f4:
-                    self.ui_queue.put(("ccay_f4",))
-                prev_f4 = d4
-            else:
                 prev_f4 = prev_f9 = prev_l = prev_r = False
+                d10 = bool(user32.GetAsyncKeyState(VK_F10) & 0x8000)
+                if d10 and not prev_f10:
+                    self.ui_queue.put(("ccay_f10",))
+                prev_f10 = d10
+            else:
+                prev_f4 = prev_f9 = prev_f10 = prev_l = prev_r = False
 
             time.sleep(0.025)
 
@@ -2068,7 +2070,7 @@ class MapTurnHubWindow(QMainWindow):
                 self._aud_debug_capture()
             elif kind == "damboc_f9":
                 self._damboc_debug_capture()
-            elif kind == "ccay_f4":
+            elif kind == "ccay_f10":
                 self._ccay_test_drop()
             elif kind == "ui_hide":
                 self.hide()
@@ -2356,11 +2358,8 @@ class MapTurnHubWindow(QMainWindow):
 
     # --- Chặt Cây ---
     def _ccay_current_monitor(self) -> dict:
-        idx = self.ccay_cfg.get("monitor_index", 1)
-        for m_idx, m, _pri in self.monitors:
-            if m_idx == idx:
-                return m
-        return self.monitors[0][1]
+        with create_mss() as sct:
+            return dict(get_chat_cay_monitor(sct, self.ccay_cfg))
 
     def _ccay_region_btn_text(self) -> str:
         r = self.ccay_cfg.get("region")
@@ -2433,9 +2432,14 @@ class MapTurnHubWindow(QMainWindow):
         self.ccay_region_btn.setText(self._ccay_region_btn_text())
 
     def _ccay_on_monitor_change(self, pos: int):
-        if 0 <= pos < len(self.monitors):
-            self.ccay_cfg["monitor_index"] = self.monitors[pos][0]
-            save_chat_cay_config(self.ccay_cfg)
+        self.ccay_cfg["monitor_idx"] = max(0, int(pos))
+        self.ccay_cfg["region"] = None
+        save_chat_cay_config(self.ccay_cfg)
+        self.ccay_region_btn.setText(self._ccay_region_btn_text())
+        mon = self._ccay_current_monitor()
+        self._append_log(
+            f"[Chặt Cây] Đổi sang {self.ccay_mon_labels[pos]} ({mon['width']}x{mon['height']} tại x={mon['left']})"
+        )
 
     def _ccay_on_thresh(self, val: int):
         self.ccay_cfg["threshold"] = round(val / 100.0, 2)
@@ -2455,7 +2459,7 @@ class MapTurnHubWindow(QMainWindow):
 
     def _ccay_test_drop(self):
         w: ChatCayTurnWorker = self.workers["chat_cay"]
-        self._append_log("[Chặt Cây] Bắt đầu Test Vứt Gỗ (F4)...")
+        self._append_log("[Chặt Cây] Bắt đầu Test Vứt Gỗ (F10)...")
         w.test_drop_async()
 
     # ================= CLEAN SHUTDOWN =================
