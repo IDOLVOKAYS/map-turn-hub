@@ -31,9 +31,9 @@ WOOD2_TEMPLATE_PATH = ASSET_DIR / "template_wood2.png"
 CONFIG_PATH = ASSET_DIR / "config.json"
 
 DEFAULT_CONFIG = {
-    "threshold": 0.72,
-    "cooldown": 1.2,
-    "scan_interval": 0.10,
+    "threshold": 0.65,
+    "cooldown": 0.35,
+    "scan_interval": 0.025,
     "once_per_appear": True,
     "auto_drop_full": True,
     "multi_scale": False,
@@ -174,7 +174,7 @@ class WinInput:
         key_map = {
             "tab": (0x09, 0x0F, 0.14),
             "esc": (0x1B, 0x01, 0.12),
-            "e": (0x45, 0x12, 0.08),
+            "e": (0x45, 0x12, 0.05),
         }
         if key not in key_map:
             pydirectinput.keyDown(key, _pause=False)
@@ -322,35 +322,41 @@ class ChatCayTurnWorker(BaseTurnWorker):
         tpl: np.ndarray,
         multi_scale: bool,
         max_bg_mean: Optional[float] = None,
+        fast_accept: float = 0.78,
     ) -> tuple[float, int, int]:
         sh, sw = screen_gray.shape
         th, tw = tpl.shape
-        if not multi_scale:
-            if sh < th or sw < tw:
-                return 0.0, 0, 0
+        if sh >= th and sw >= tw:
             res = cv2.matchTemplate(screen_gray, tpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
             x0, y0 = max_loc
-            if max_bg_mean is not None and float(screen_gray[y0 : y0 + th, x0 : x0 + tw].mean()) > max_bg_mean:
-                return 0.0, 0, 0
-            return float(max_val), x0 + tw // 2, y0 + th // 2
+            bg_ok = max_bg_mean is None or float(screen_gray[y0 : y0 + th, x0 : x0 + tw].mean()) <= max_bg_mean
+            base_score = float(max_val) if bg_ok else 0.0
+            # Fast-path: ở 1080p chuẩn hoặc khi đã khớp cao ở tỉ lệ 1.0x -> trả kết quả ngay lập tức (~2-4ms)!
+            if not multi_scale or base_score >= fast_accept:
+                return base_score, x0 + tw // 2, y0 + th // 2
+        elif not multi_scale:
+            return 0.0, 0, 0
+        else:
+            base_score, x0, y0 = 0.0, 0, 0
 
-        best = 0.0
-        best_cx, best_cy = 0, 0
-        for scale in (0.75, 0.85, 1.0, 1.15, 1.3):
+        best = base_score
+        best_cx = x0 + tw // 2 if base_score > 0 else 0
+        best_cy = y0 + th // 2 if base_score > 0 else 0
+        for scale in (0.75, 0.85, 1.15, 1.3):
             nw, nh = int(tw * scale), int(th * scale)
             if nw < 10 or nh < 10 or nh > sh or nw > sw:
                 continue
-            resized = tpl if scale == 1.0 else cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+            resized = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
             res = cv2.matchTemplate(screen_gray, resized, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            x0, y0 = max_loc
-            if max_bg_mean is not None and float(screen_gray[y0 : y0 + nh, x0 : x0 + nw].mean()) > max_bg_mean:
+            sx0, sy0 = max_loc
+            if max_bg_mean is not None and float(screen_gray[sy0 : sy0 + nh, sx0 : sx0 + nw].mean()) > max_bg_mean:
                 continue
             if max_val > best:
                 best = float(max_val)
-                best_cx = x0 + nw // 2
-                best_cy = y0 + nh // 2
+                best_cx = sx0 + nw // 2
+                best_cy = sy0 + nh // 2
         return best, best_cx, best_cy
 
     def _bag_open_score(self, sct, bag_region: dict, use_ms: bool) -> float:
@@ -551,15 +557,18 @@ class ChatCayTurnWorker(BaseTurnWorker):
         threading.Thread(target=_run_test, daemon=True).start()
 
     def _run(self) -> None:
-        self.on_log("[Chặt Cây] Bắt đầu quét [E] CHẶT CÂY & túi đầy (lọc tuyết trắng)...")
-        self._emit_status("Đang quét [E] CHẶT CÂY...", "#2ecc71", 0.0, 0.0)
+        self.on_log("[Chặt Cây] Bắt đầu quét siêu tốc (<25ms) - thấy [E] là chặt ngay!")
+        self._emit_status("Đang quét siêu tốc [E] CHẶT CÂY...", "#2ecc71", 0.0, 0.0)
 
         last_e_time = 0.0
         was_e_visible = False
-        e_miss_count = 0
 
         was_chopping = False
         chop_miss_count = 0
+
+        last_bot_scan = 0.0
+        score_chop = 0.0
+        score_full = 0.0
 
         last_full_time = 0.0
         was_full_visible = False
@@ -571,87 +580,59 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 full_screen = get_chat_cay_monitor(sct, self.cfg)
                 w, h = full_screen["width"], full_screen["height"]
                 threshold = self.cfg["threshold"]
-                cooldown = self.cfg["cooldown"]
+                cooldown = max(0.18, float(self.cfg["cooldown"]))
                 once_mode = self.cfg["once_per_appear"]
                 multi_scale = self.cfg["multi_scale"]
                 auto_drop = self.cfg.get("auto_drop_full", True)
 
-                # ROI 1: [E] CHẶT CÂY
-                roi_e = self.cfg.get("region") or {
-                    "left": full_screen["left"] + int(w * 0.80),
-                    "top": full_screen["top"] + int(h * 0.40),
-                    "width": int(w * 0.20),
-                    "height": int(h * 0.24),
-                }
-                # ROI 2: Thanh ĐANG CHẶT CÂY + thông báo TÚI ĐỒ ĐÃ ĐẦY (quét rộng 50% dưới giữa bắt cả thông báo xếp chồng)
-                roi_bottom = {
-                    "left": full_screen["left"] + int(w * 0.25),
-                    "top": full_screen["top"] + int(h * 0.50),
-                    "width": int(w * 0.50),
-                    "height": int(h * 0.50),
-                }
+                # Nếu người dùng lỡ kéo vùng quét to gần hết màn hình (>70%) làm chậm, tự thu về vùng phải chuẩn siêu tốc!
+                custom_reg = self.cfg.get("region")
+                if custom_reg and custom_reg["width"] < int(w * 0.70) and custom_reg["height"] < int(h * 0.70):
+                    roi_e = custom_reg
+                else:
+                    roi_e = {
+                        "left": full_screen["left"] + int(w * 0.76),
+                        "top": full_screen["top"] + int(h * 0.36),
+                        "width": int(w * 0.24),
+                        "height": int(h * 0.30),
+                    }
 
+                # BƯỚC 1 (ƯU TIÊN SỐ 1 - ~3ms): Quét [E] CHẶT CÂY & BẤM NGAY LẬP TỨC!
                 score_e = 0.0
-                score_chop = 0.0
-                score_full = 0.0
                 try:
                     gray_e = cv2.cvtColor(np.array(sct.grab(roi_e)), cv2.COLOR_BGRA2GRAY)
-                    # Ô [E] CHẶT CÂY có nền đen mờ (mean ~ 35-65), lọc bỏ tuyết trắng (mean > 120)
-                    score_e, _, _ = self._match_pos(gray_e, self.template_gray, multi_scale, max_bg_mean=120.0)
-
-                    gray_bot = cv2.cvtColor(np.array(sct.grab(roi_bottom)), cv2.COLOR_BGRA2GRAY)
-                    if self.chopping_template_gray is not None:
-                        score_chop, _, _ = self._match_pos(
-                            gray_bot, self.chopping_template_gray, multi_scale, max_bg_mean=140.0
-                        )
-                    if auto_drop and self.full_template_gray is not None and self.wood_templates:
-                        # Ô TÚI ĐỒ ĐÃ ĐẦY luôn là hộp đen (mean ~ 41), lọc bỏ hoàn toàn tuyết trắng (mean > 115)
-                        score_full, _, _ = self._match_pos(
-                            gray_bot, self.full_template_gray, multi_scale, max_bg_mean=115.0
-                        )
+                    score_e, _, _ = self._match_pos(
+                        gray_e, self.template_gray, multi_scale, max_bg_mean=120.0, fast_accept=threshold
+                    )
                 except Exception:
                     pass
 
                 now = time.perf_counter()
+                pressed_now = False
 
-                # Trạng thái ĐANG CHẶT CÂY
-                is_chopping = score_chop >= 0.65
-                if is_chopping:
-                    chop_miss_count = 0
-                    was_chopping = True
-                else:
-                    if was_chopping:
-                        chop_miss_count += 1
-                        if chop_miss_count >= 4:
-                            was_chopping = False
-                            self.tree_count += 1
-                            self.on_log(f"[Chặt Cây] Chặt xong cây #{self.tree_count}!")
+                # Nếu vừa chặt xong cây cũ (>= 0.8s sau lần bấm E trước) mà chữ [E] CHẶT CÂY đã hiện lại -> mở khóa bấm luôn!
+                if was_chopping and score_e >= threshold and (now - last_e_time >= 0.85):
+                    try:
+                        roi_chop_quick = {
+                            "left": full_screen["left"] + int(w * 0.32),
+                            "top": full_screen["top"] + int(h * 0.82),
+                            "width": int(w * 0.36),
+                            "height": int(h * 0.16),
+                        }
+                        if self.chopping_template_gray is not None:
+                            g_cq = cv2.cvtColor(np.array(sct.grab(roi_chop_quick)), cv2.COLOR_BGRA2GRAY)
+                            sc_q, _, _ = self._match_pos(
+                                g_cq, self.chopping_template_gray, multi_scale, max_bg_mean=140.0
+                            )
+                            if sc_q < 0.65:
+                                was_chopping = False
+                                chop_miss_count = 0
+                                self.tree_count += 1
+                                self.on_log(f"[Chặt Cây] Chặt xong cây #{self.tree_count}!")
+                    except Exception:
+                        pass
 
-                status_text = "Đang chặt cây..." if was_chopping else "Đang quét [E]..."
-                status_color = "#3498db" if was_chopping else "#2ecc71"
-
-                # 1) Ưu tiên xử lý TÚI ĐỒ ĐÃ ĐẦY (đã lọc nền tối < 115 chống 100% báo nhầm trên tuyết)
-                if auto_drop and self.full_template_gray is not None and self.wood_templates:
-                    if score_full >= 0.68:
-                        full_miss_count = 0
-                        should_drop = (not was_full_visible) and (now - last_full_time >= 3.5)
-                        was_full_visible = True
-                        if should_drop:
-                            self.on_log(f"[Chặt Cây] Phát hiện TÚI ĐỒ ĐÃ ĐẦY ({score_full:.2f})!")
-                            self.drop_count += 1
-                            self._handle_full_bag(sct, full_screen, multi_scale)
-                            last_full_time = time.perf_counter()
-                            was_e_visible = False
-                            status_text = "Đã vứt gỗ xong!"
-                            status_color = "#e67e22"
-                    else:
-                        full_miss_count += 1
-                        if full_miss_count >= 3:
-                            was_full_visible = False
-
-                # 2) Xử lý [E] CHẶT CÂY (chỉ ấn khi KHÔNG đang chặt)
                 if not was_chopping and score_e >= threshold:
-                    e_miss_count = 0
                     should_e = (
                         (not was_e_visible and (now - last_e_time >= cooldown))
                         if once_mode
@@ -659,19 +640,75 @@ class ChatCayTurnWorker(BaseTurnWorker):
                     )
                     was_e_visible = True
                     if should_e:
+                        # BẤM E TỨC THÌ NGAY FRAME ĐẦU TIÊN THẤY CHỮ E!
                         WinInput.press_key("e")
-                        last_e_time = now
+                        last_e_time = time.perf_counter()
                         self.press_count += 1
-                        status_text = f"Đã ấn E chặt cây (#{self.press_count})!"
-                        status_color = "#f1c40f"
-                elif score_e < threshold:
-                    e_miss_count += 1
-                    if e_miss_count >= 3:
-                        was_e_visible = False
+                        pressed_now = True
+                elif score_e < (threshold - 0.06):
+                    # Vừa mất chữ E là mở khóa ngay ở frame kế tiếp (không chờ 3 frame trễ như cũ)
+                    was_e_visible = False
+
+                # BƯỚC 2 (CHẠY THƯA ~6 FPS ĐỂ KHÔNG BAO GIỜ LÀM CHẬM VÒNG QUÉT E): Quét ĐANG CHẶT & TÚI ĐỒ ĐÃ ĐẦY
+                now2 = time.perf_counter()
+                if now2 - last_bot_scan >= 0.16:
+                    last_bot_scan = now2
+                    roi_bottom = {
+                        "left": full_screen["left"] + int(w * 0.25),
+                        "top": full_screen["top"] + int(h * 0.50),
+                        "width": int(w * 0.50),
+                        "height": int(h * 0.50),
+                    }
+                    try:
+                        gray_bot = cv2.cvtColor(np.array(sct.grab(roi_bottom)), cv2.COLOR_BGRA2GRAY)
+                        if self.chopping_template_gray is not None:
+                            score_chop, _, _ = self._match_pos(
+                                gray_bot, self.chopping_template_gray, multi_scale, max_bg_mean=140.0
+                            )
+                        if auto_drop and self.full_template_gray is not None and self.wood_templates:
+                            score_full, _, _ = self._match_pos(
+                                gray_bot, self.full_template_gray, multi_scale, max_bg_mean=115.0
+                            )
+                    except Exception:
+                        pass
+
+                    is_chopping = score_chop >= 0.65
+                    if is_chopping:
+                        chop_miss_count = 0
+                        was_chopping = True
+                    elif was_chopping:
+                        chop_miss_count += 1
+                        if chop_miss_count >= 2:
+                            was_chopping = False
+                            self.tree_count += 1
+                            self.on_log(f"[Chặt Cây] Chặt xong cây #{self.tree_count}!")
+
+                    if auto_drop and self.full_template_gray is not None and self.wood_templates:
+                        if score_full >= 0.68:
+                            full_miss_count = 0
+                            should_drop = (not was_full_visible) and (now2 - last_full_time >= 3.5)
+                            was_full_visible = True
+                            if should_drop:
+                                self.on_log(f"[Chặt Cây] Phát hiện TÚI ĐỒ ĐÃ ĐẦY ({score_full:.2f})!")
+                                self.drop_count += 1
+                                self._handle_full_bag(sct, full_screen, multi_scale)
+                                last_full_time = time.perf_counter()
+                                was_e_visible = False
+                                self._emit_status("Đã vứt gỗ xong!", "#e67e22", score_e, score_full)
+                        else:
+                            full_miss_count += 1
+                            if full_miss_count >= 2:
+                                was_full_visible = False
 
                 if not self.dropping:
-                    self._emit_status(status_text, status_color, score_e, score_full)
+                    if pressed_now:
+                        self._emit_status(f"Đã ấn E chặt cây ngay (#{self.press_count})!", "#f1c40f", score_e, score_full)
+                    else:
+                        status_text = "Đang chặt cây..." if was_chopping else "Đang quét siêu tốc [E]..."
+                        status_color = "#3498db" if was_chopping else "#2ecc71"
+                        self._emit_status(status_text, status_color, score_e, score_full)
 
                 elapsed = time.perf_counter() - t0
-                sleep_time = max(0.02, self.cfg["scan_interval"] - elapsed)
+                fast_interval = min(0.03, float(self.cfg.get("scan_interval", 0.025)))
+                sleep_time = max(0.008, fast_interval - elapsed)
                 self.stop_event.wait(sleep_time)
