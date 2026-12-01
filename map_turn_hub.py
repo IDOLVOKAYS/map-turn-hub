@@ -57,6 +57,12 @@ from hub_core.cyber_widgets import (
 )
 from hub_core.turn_audition import AuditionTurnWorker
 from hub_core.turn_cau_ca import CauCaTurnWorker
+from hub_core.turn_chat_cay import (
+    TEMPLATE_PATH as CCAY_TEMPLATE_PATH,
+    ChatCayTurnWorker,
+    load_chat_cay_config,
+    save_chat_cay_config,
+)
 from hub_core.turn_dam_boc import DamBocTurnWorker
 from hub_core.turn_mo_rac import MoRacTurnWorker
 from hub_core.turn_vat_sua_bo import (
@@ -174,6 +180,20 @@ TURN_META = [
             'chuẩn DirectInput theo chu kỳ 5 giây.'
         ),
         "settings_title": "Cài đặt Mở Rác (Auto E)",
+    },
+    {
+        "id": "chat_cay",
+        "nav_label": "Chặt Cây [E]",
+        "title_main": "AUTO CHẶT CÂY",
+        "title_accent": "PRO",
+        "plain_title": "AUTO CHẶT CÂY [E]",
+        "desc_template": (
+            'Tự quét chữ '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">E</span> '
+            'chặt cây  •  Tự mở túi kéo gỗ xuống ĐỒ DƯỚI ĐẤT khi đầy.'
+        ),
+        "settings_title": "Cài đặt Chặt Cây PRO [E]",
     },
 ]
 
@@ -533,13 +553,17 @@ class MapTurnHubWindow(QMainWindow):
         )
         self.ui_scale = self.target_phys_scale
 
-        # Shared config for Vắt Sữa Bò
+        # Shared config for Vắt Sữa Bò & Chặt Cây
         self.vsb_cfg = load_config()
+        self.ccay_cfg = load_chat_cay_config()
         self.monitors = list_monitors()
+        primary_idx = next((idx for idx, _m, pri in self.monitors if pri), 1) if self.monitors else 1
         if self.vsb_cfg.get("monitor_index") is None and self.monitors:
-            primary = next((idx for idx, _m, pri in self.monitors if pri), 1)
-            self.vsb_cfg["monitor_index"] = primary
+            self.vsb_cfg["monitor_index"] = primary_idx
             save_config(self.vsb_cfg)
+        if self.ccay_cfg.get("monitor_index") is None and self.monitors:
+            self.ccay_cfg["monitor_index"] = primary_idx
+            save_chat_cay_config(self.ccay_cfg)
 
         # Default OFF so Windows 11 keeps FiveM in hardware DirectFlip mode (zero game FPS drop)
         self.always_on_top = bool(self.hub_cfg.get("always_on_top", False))
@@ -572,6 +596,13 @@ class MapTurnHubWindow(QMainWindow):
                 on_status=lambda t, c, d: self._post_status("mo_rac", t, c, d),
                 on_progress=lambda f, r: self._post_progress("mo_rac", f, r),
             ),
+            "chat_cay": ChatCayTurnWorker(
+                on_log=lambda m: self._post_log("chat_cay", m),
+                on_status=lambda t, c, d: self._post_status("chat_cay", t, c, d),
+                cfg=self.ccay_cfg,
+                on_hide_ui=lambda: self.ui_queue.put(("ui_hide",)),
+                on_show_ui=lambda: self.ui_queue.put(("ui_show",)),
+            ),
         }
 
         self.nav_buttons: dict[str, CyberNavButton] = {}
@@ -582,6 +613,7 @@ class MapTurnHubWindow(QMainWindow):
         self._build_ui()
         self._install_zoom_shortcuts()
         self._load_vsb_template_preview()
+        self._load_ccay_template_preview()
         self._select_turn("audition", initial=True)
         self._apply_scale(self.ui_scale, resize_window=True, save=False)
 
@@ -880,8 +912,9 @@ class MapTurnHubWindow(QMainWindow):
         )
         self.log_box.setFixedHeight(_px(94, s, 54))
 
-        # Keep template preview crisp
+        # Keep template previews crisp
         self._load_vsb_template_preview()
+        self._load_ccay_template_preview()
 
         # Minimum size always allows shrinking cleanly across 100% and 125% monitors
         self.setMinimumSize(int(round(BASE_W * 0.54)), int(round(BASE_H * 0.54)))
@@ -1241,6 +1274,7 @@ class MapTurnHubWindow(QMainWindow):
         self._build_panel_cau_ca()
         self._build_panel_dam_boc()
         self._build_panel_mo_rac()
+        self._build_panel_chat_cay()
 
         self.mf_lay.addWidget(settings_card, 1)
 
@@ -1699,6 +1733,149 @@ class MapTurnHubWindow(QMainWindow):
 
         self.panel_indices["mo_rac"] = self.settings_stack.addWidget(self._wrap_scroll(page))
 
+    # ---------- PANEL 6: CHẶT CÂY PRO [E] ----------
+    def _build_panel_chat_cay(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 2, 4, 2)
+        lay.setSpacing(7)
+
+        tpl_card = QFrame()
+        tpl_card.setObjectName("SubRowCard")
+        tc_lay = QVBoxLayout(tpl_card)
+        tc_lay.setContentsMargins(10, 7, 10, 8)
+        tc_lay.setSpacing(6)
+
+        tr = QHBoxLayout()
+        t_lbl = QLabel("Mẫu [E] CHẶT CÂY:")
+        t_lbl.setStyleSheet("font-weight: 700; color: #e2e8ff;")
+        tr.addWidget(t_lbl)
+        self.ccay_tpl_status = QLabel("")
+        self.ccay_tpl_status.setObjectName("ValuePill")
+        tr.addWidget(self.ccay_tpl_status)
+        tr.addStretch()
+        self.ccay_tpl_preview = QLabel("Chưa có mẫu")
+        self.ccay_tpl_preview.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid rgba(110,124,225,0.35); border-radius: 6px; padding: 2px 6px;"
+        )
+        tr.addWidget(self.ccay_tpl_preview)
+        tc_lay.addLayout(tr)
+
+        br = QHBoxLayout()
+        br.setSpacing(6)
+        cap_btn = QPushButton("Chụp mẫu E")
+        cap_btn.setObjectName("CyberActionBtn")
+        cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cap_btn.clicked.connect(self._ccay_capture_template)
+        self._scalable_action_btns.append((cap_btn, 30))
+        br.addWidget(cap_btn, 1)
+
+        self.ccay_region_btn = QPushButton(self._ccay_region_btn_text())
+        self.ccay_region_btn.setObjectName("CyberSubBtn")
+        self.ccay_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ccay_region_btn.clicked.connect(self._ccay_select_region)
+        self._scalable_action_btns.append((self.ccay_region_btn, 30))
+        br.addWidget(self.ccay_region_btn, 1)
+
+        rst_reg = QPushButton("↺")
+        rst_reg.setObjectName("CyberSubBtn")
+        rst_reg.setFixedWidth(30)
+        rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_reg.clicked.connect(self._ccay_reset_region)
+        self._scalable_action_btns.append((rst_reg, 30))
+        br.addWidget(rst_reg)
+        tc_lay.addLayout(br)
+
+        mr = QHBoxLayout()
+        mr.setSpacing(6)
+        mr.addWidget(QLabel("Màn hình:"))
+        self.ccay_mon_combo = QComboBox()
+        self.ccay_mon_combo.addItems(self.monitor_labels)
+        cur_idx = self.ccay_cfg.get("monitor_index", 1)
+        cur_pos = next((i for i, (idx, _m, _p) in enumerate(self.monitors) if idx == cur_idx), 0)
+        self.ccay_mon_combo.setCurrentIndex(cur_pos)
+        self.ccay_mon_combo.currentIndexChanged.connect(self._ccay_on_monitor_change)
+        mr.addWidget(self.ccay_mon_combo, 1)
+
+        test_drop_btn = QPushButton("Test Vứt Gỗ (F4)")
+        test_drop_btn.setObjectName("CyberActionBtn")
+        test_drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        test_drop_btn.clicked.connect(self._ccay_test_drop)
+        self._scalable_action_btns.append((test_drop_btn, 28))
+        mr.addWidget(test_drop_btn)
+        tc_lay.addLayout(mr)
+        lay.addWidget(tpl_card)
+
+        # 2-column sliders
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl_row = QHBoxLayout(sl_card)
+        sl_row.setContentsMargins(10, 7, 10, 8)
+        sl_row.setSpacing(14)
+
+        col_l = QVBoxLayout()
+        col_l.setSpacing(4)
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Ngưỡng nhận diện:"))
+        r1.addStretch()
+        self.ccay_thresh_lbl = QLabel(f"{self.ccay_cfg['threshold']:.2f}")
+        self.ccay_thresh_lbl.setObjectName("ValuePill")
+        r1.addWidget(self.ccay_thresh_lbl)
+        col_l.addLayout(r1)
+
+        self.ccay_thresh_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ccay_thresh_slider.setRange(40, 95)
+        self.ccay_thresh_slider.setValue(int(round(self.ccay_cfg["threshold"] * 100)))
+        self.ccay_thresh_slider.valueChanged.connect(self._ccay_on_thresh)
+        col_l.addWidget(self.ccay_thresh_slider)
+        sl_row.addLayout(col_l, 1)
+
+        col_r = QVBoxLayout()
+        col_r.setSpacing(4)
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("Chờ giữa 2 lần E:"))
+        r2.addStretch()
+        self.ccay_cd_lbl = QLabel(f"{self.ccay_cfg['cooldown']:.1f}s")
+        self.ccay_cd_lbl.setObjectName("ValuePill")
+        r2.addWidget(self.ccay_cd_lbl)
+        col_r.addLayout(r2)
+
+        self.ccay_cd_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ccay_cd_slider.setRange(3, 100)
+        self.ccay_cd_slider.setValue(int(round(self.ccay_cfg["cooldown"] * 10)))
+        self.ccay_cd_slider.valueChanged.connect(self._ccay_on_cd)
+        col_r.addWidget(self.ccay_cd_slider)
+        sl_row.addLayout(col_r, 1)
+        lay.addWidget(sl_card)
+
+        cb_card = QFrame()
+        cb_card.setObjectName("SubRowCard")
+        cb_lay = QVBoxLayout(cb_card)
+        cb_lay.setContentsMargins(10, 4, 10, 4)
+        cb_lay.setSpacing(2)
+
+        self.ccay_once_cb = CyberCheckBox("Chỉ ấn E 1 lần mỗi khi hiện chữ")
+        self.ccay_once_cb.setChecked(bool(self.ccay_cfg["once_per_appear"]))
+        self.ccay_once_cb.toggled.connect(self._ccay_save_checks)
+        self._scalable_checkboxes.append(self.ccay_once_cb)
+        cb_lay.addWidget(self.ccay_once_cb)
+
+        self.ccay_autodrop_cb = CyberCheckBox("Tự kéo gỗ vào ô trống ĐỒ DƯỚI ĐẤT khi túi đầy")
+        self.ccay_autodrop_cb.setChecked(bool(self.ccay_cfg.get("auto_drop_full", True)))
+        self.ccay_autodrop_cb.toggled.connect(self._ccay_save_checks)
+        self._scalable_checkboxes.append(self.ccay_autodrop_cb)
+        cb_lay.addWidget(self.ccay_autodrop_cb)
+
+        self.ccay_multi_cb = CyberCheckBox("Quét đa tỷ lệ (nếu khác 1920x1080)")
+        self.ccay_multi_cb.setChecked(bool(self.ccay_cfg["multi_scale"]))
+        self.ccay_multi_cb.toggled.connect(self._ccay_save_checks)
+        self._scalable_checkboxes.append(self.ccay_multi_cb)
+        cb_lay.addWidget(self.ccay_multi_cb)
+        lay.addWidget(cb_card)
+        lay.addStretch()
+
+        self.panel_indices["chat_cay"] = self.settings_stack.addWidget(self._wrap_scroll(inner))
+
     # ================= TURN SWITCHING & F3 TOGGLE =================
     def _get_meta(self, turn_id: str) -> dict:
         return next(m for m in TURN_META if m["id"] == turn_id)
@@ -1827,6 +2004,12 @@ class MapTurnHubWindow(QMainWindow):
                 if d9 and not prev_f9:
                     self.ui_queue.put(("damboc_f9",))
                 prev_f9 = d9
+            elif self.selected_turn_id == "chat_cay":
+                prev_f9 = prev_l = prev_r = False
+                d4 = bool(user32.GetAsyncKeyState(VK_F4) & 0x8000)
+                if d4 and not prev_f4:
+                    self.ui_queue.put(("ccay_f4",))
+                prev_f4 = d4
             else:
                 prev_f4 = prev_f9 = prev_l = prev_r = False
 
@@ -1885,6 +2068,13 @@ class MapTurnHubWindow(QMainWindow):
                 self._aud_debug_capture()
             elif kind == "damboc_f9":
                 self._damboc_debug_capture()
+            elif kind == "ccay_f4":
+                self._ccay_test_drop()
+            elif kind == "ui_hide":
+                self.hide()
+            elif kind == "ui_show":
+                self.show()
+                self.raise_()
             elif kind == "log":
                 _, _tid, msg = item
                 self._append_log(msg)
@@ -1941,6 +2131,8 @@ class MapTurnHubWindow(QMainWindow):
             ("AUTO CÂU CÁ V3", '<span style="color:#38bdf8; font-weight:700;">AUTO CÂU CÁ V3</span>'),
             ("AUTO ĐẤM BỐC", '<span style="color:#f472b6; font-weight:700;">AUTO ĐẤM BỐC</span>'),
             ("AUTO MỞ RÁC (AUTO E)", '<span style="color:#fbbf24; font-weight:700;">AUTO MỞ RÁC (AUTO E)</span>'),
+            ("AUTO CHẶT CÂY [E]", '<span style="color:#34d399; font-weight:700;">AUTO CHẶT CÂY [E]</span>'),
+            ("[Chặt Cây]", '<span style="color:#34d399; font-weight:700;">[Chặt Cây]</span>'),
         ]
         for old, new in replacements:
             safe = safe.replace(html.escape(old), new)
@@ -2161,6 +2353,110 @@ class MapTurnHubWindow(QMainWindow):
         w: MoRacTurnWorker = self.workers["mo_rac"]
         w.interval_seconds = round(val / 10.0, 1)
         self.mr_interval_val.setText(f"{w.interval_seconds:.1f}s")
+
+    # --- Chặt Cây ---
+    def _ccay_current_monitor(self) -> dict:
+        idx = self.ccay_cfg.get("monitor_index", 1)
+        for m_idx, m, _pri in self.monitors:
+            if m_idx == idx:
+                return m
+        return self.monitors[0][1]
+
+    def _ccay_region_btn_text(self) -> str:
+        r = self.ccay_cfg.get("region")
+        return f"Vùng E: {r['width']}x{r['height']}" if r else "Vùng mặc định (Phải)"
+
+    def _load_ccay_template_preview(self):
+        w: ChatCayTurnWorker = self.workers["chat_cay"]
+        bgr = w.reload_templates()
+        self.ccay_tpl_status.setText(w.templates_summary())
+        if bgr is None:
+            self.ccay_tpl_preview.setPixmap(QPixmap())
+            self.ccay_tpl_preview.setText("Chưa có template.png")
+            return
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, width, ch = rgb.shape
+        qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
+        pm = QPixmap.fromImage(qimg).scaled(
+            _px(155, self.ui_scale, 90),
+            _px(30, self.ui_scale, 18),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.ccay_tpl_preview.setText("")
+        self.ccay_tpl_preview.setPixmap(pm)
+
+    def _open_snipper_on_mon(self, title: str, mon: dict, on_done):
+        self.is_snipping = True
+        self.hide()
+
+        def _finish(region):
+            self.is_snipping = False
+            self._active_snipper = None
+            on_done(region)
+            self.show()
+            self.raise_()
+
+        def _cancel():
+            self.is_snipping = False
+            self._active_snipper = None
+            self.show()
+            self.raise_()
+
+        QTimer.singleShot(
+            140, lambda: setattr(self, "_active_snipper", ScreenSnipper(title, mon, _finish, _cancel))
+        )
+
+    def _ccay_capture_template(self):
+        def _done(region):
+            with create_mss() as sct:
+                shot = sct.grab(region)
+                img = np.array(shot)[:, :, :3]
+                cv2.imwrite(str(CCAY_TEMPLATE_PATH), img)
+            self._load_ccay_template_preview()
+            self._append_log("[Chặt Cây] Đã cập nhật mẫu template.png mới.")
+
+        self._open_snipper_on_mon("Kéo chọn sát chữ [E] CHẶT CÂY", self._ccay_current_monitor(), _done)
+
+    def _ccay_select_region(self):
+        def _done(region):
+            self.ccay_cfg["region"] = region
+            save_chat_cay_config(self.ccay_cfg)
+            self.ccay_region_btn.setText(self._ccay_region_btn_text())
+            self._append_log(f"[Chặt Cây] Đã đặt vùng quét E: {region}")
+
+        self._open_snipper_on_mon("Chọn vùng chứa chữ [E] CHẶT CÂY", self._ccay_current_monitor(), _done)
+
+    def _ccay_reset_region(self):
+        self.ccay_cfg["region"] = None
+        save_chat_cay_config(self.ccay_cfg)
+        self.ccay_region_btn.setText(self._ccay_region_btn_text())
+
+    def _ccay_on_monitor_change(self, pos: int):
+        if 0 <= pos < len(self.monitors):
+            self.ccay_cfg["monitor_index"] = self.monitors[pos][0]
+            save_chat_cay_config(self.ccay_cfg)
+
+    def _ccay_on_thresh(self, val: int):
+        self.ccay_cfg["threshold"] = round(val / 100.0, 2)
+        self.ccay_thresh_lbl.setText(f"{self.ccay_cfg['threshold']:.2f}")
+        save_chat_cay_config(self.ccay_cfg)
+
+    def _ccay_on_cd(self, val: int):
+        self.ccay_cfg["cooldown"] = round(val / 10.0, 1)
+        self.ccay_cd_lbl.setText(f"{self.ccay_cfg['cooldown']:.1f}s")
+        save_chat_cay_config(self.ccay_cfg)
+
+    def _ccay_save_checks(self):
+        self.ccay_cfg["once_per_appear"] = self.ccay_once_cb.isChecked()
+        self.ccay_cfg["auto_drop_full"] = self.ccay_autodrop_cb.isChecked()
+        self.ccay_cfg["multi_scale"] = self.ccay_multi_cb.isChecked()
+        save_chat_cay_config(self.ccay_cfg)
+
+    def _ccay_test_drop(self):
+        w: ChatCayTurnWorker = self.workers["chat_cay"]
+        self._append_log("[Chặt Cây] Bắt đầu Test Vứt Gỗ (F4)...")
+        w.test_drop_async()
 
     # ================= CLEAN SHUTDOWN =================
     def closeEvent(self, event):

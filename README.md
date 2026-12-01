@@ -1,6 +1,6 @@
 # Map Turn Hub (FiveM)
 
-Giao diện gộp 5 tool tự động cho FiveM về 1 ứng dụng duy nhất, quy toàn bộ phím bật/tắt về **`F3`**.
+Giao diện gộp 6 tool tự động cho FiveM về 1 ứng dụng duy nhất, quy toàn bộ phím bật/tắt về **`F3`**.
 
 ## Danh sách Turn tích hợp
 1. **Audition V3**: Nhận diện mũi tên, tự đảo chiều nút đỏ, delay lượt đầu `0.22s`, canh viên bi bấm `SPACE`, hỗ trợ giới hạn 50% ở >=12 phím (`F4`) và tinh chỉnh bấm sớm `[ / ]`.
@@ -8,6 +8,7 @@ Giao diện gộp 5 tool tự động cho FiveM về 1 ứng dụng duy nhất, 
 3. **Câu Cá V3**: Tự bấm phím `4` -> click `Confirm` -> quét hồ nước và bám chuột theo cá mục tiêu.
 4. **Đấm Bốc (Bao Đấm)**: Hỗ trợ cả giao diện Xanh Mint và Hồng tím, tự click **Bắt đầu**, bấm nhanh `Q / D` (1ms SendInput) và tự click **Tập tiếp**.
 5. **Mở Rác (Auto E)**: Nhấn giữ phím `E` chuẩn DirectInput theo chu kỳ tùy chỉnh (mặc định `5s`).
+6. **Chặt Cây PRO [E]**: Quét chữ `[E] CHẶT CÂY`, nhận diện đang chặt cây, tự mở túi và kéo gỗ (`Gỗ cứng` / `Gỗ quý`) xuống ô trống ở **ĐỒ DƯỚI ĐẤT** khi túi đầy (hỗ trợ **Test Vứt `F4`**).
 
 ## Cách cài đặt & chạy
 ```bash
