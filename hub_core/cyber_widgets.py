@@ -130,6 +130,24 @@ def make_turn_icon(turn_id: str, color: str = "#ffffff", size: int = 22) -> QIco
         p.drawLine(QPointF(s * 0.42, s * 0.42), QPointF(s * 0.44, s * 0.72))
         p.drawLine(QPointF(s * 0.58, s * 0.42), QPointF(s * 0.56, s * 0.72))
 
+    elif turn_id == "chat_cay":
+        # Crisp layered pine tree icon
+        pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        crown = QPolygonF([
+            QPointF(s * 0.50, s * 0.12),
+            QPointF(s * 0.72, s * 0.42),
+            QPointF(s * 0.60, s * 0.42),
+            QPointF(s * 0.80, s * 0.70),
+            QPointF(s * 0.20, s * 0.70),
+            QPointF(s * 0.40, s * 0.42),
+            QPointF(s * 0.28, s * 0.42),
+        ])
+        p.drawPolygon(crown)
+        p.drawLine(QPointF(s * 0.50, s * 0.70), QPointF(s * 0.50, s * 0.89))
+        p.drawLine(QPointF(s * 0.36, s * 0.89), QPointF(s * 0.64, s * 0.89))
+
     p.end()
     return QIcon(pm)
 
@@ -582,8 +600,8 @@ class CyberNavButton(QPushButton):
         super().__init__(label, parent)
         self.turn_id = turn_id
         self._scale = 1.0
-        self._icon_sz = 20
-        self.setFixedHeight(46)
+        self._icon_sz = 19
+        self.setFixedHeight(42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._selected = False
         self._running = False
@@ -597,8 +615,8 @@ class CyberNavButton(QPushButton):
 
     def set_ui_scale(self, scale: float) -> None:
         self._scale = scale
-        self._icon_sz = max(14, int(round(20 * scale)))
-        self.setFixedHeight(max(32, int(round(46 * scale))))
+        self._icon_sz = max(14, int(round(19 * scale)))
+        self.setFixedHeight(max(30, int(round(42 * scale))))
         self._rebuild_icons()
         self.update()
 
