@@ -1,0 +1,11 @@
+{
+  "threshold": 0.72,
+  "cooldown": 1.2,
+  "scan_interval": 0.1,
+  "once_per_appear": true,
+  "auto_drop_full": true,
+  "multi_scale": false,
+  "always_on_top": true,
+  "monitor_index": 2,
+  "region": null
+}
