@@ -1,5 +1,6 @@
 import ctypes
 import json
+import os
 import sys
 import threading
 import time
@@ -34,6 +35,8 @@ CHOPPING_TEMPLATE_PATH = APP_DIR / "template_chopping.png"
 WOOD1_TEMPLATE_PATH = APP_DIR / "template_wood1.png"
 WOOD2_TEMPLATE_PATH = APP_DIR / "template_wood2.png"
 CONFIG_PATH = APP_DIR / "config.json"
+LOG_PATH = APP_DIR / "auto_chop.log"
+PID_PATH = APP_DIR / "app.pid"
 
 DEFAULT_CONFIG = {
     "threshold": 0.72,
@@ -43,6 +46,7 @@ DEFAULT_CONFIG = {
     "auto_drop_full": True,
     "multi_scale": False,
     "always_on_top": True,
+    "monitor_idx": 0,  # 0 = Tự động (theo FiveM / Màn chính), 1..N = Màn cụ thể
     "region": None,  # Optional custom ROI for [E] CHẶT CÂY
 }
 
@@ -167,10 +171,58 @@ class WinInput:
         time.sleep(0.10)
 
     @staticmethod
+    def find_game_hwnd() -> int:
+        # Chỉ tìm đúng class cửa sổ engine GTA V / FiveM (grcWindow), tuyệt đối không bắt nhầm Chrome/Discord!
+        hwnd = ctypes.windll.user32.FindWindowW("grcWindow", None)
+        return int(hwnd) if hwnd else 0
+
+    @staticmethod
+    def hwnd_info(hwnd: int) -> str:
+        if not hwnd:
+            return "0"
+        user32 = ctypes.windll.user32
+        cls = ctypes.create_unicode_buffer(128)
+        tit = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, 128)
+        user32.GetWindowTextW(hwnd, tit, 128)
+        return f"{hwnd}({cls.value}:{tit.value[:28]})"
+
+    @staticmethod
+    def focus_window(hwnd: int):
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    @staticmethod
     def press_key(key: str):
-        pydirectinput.keyDown(key)
-        time.sleep(0.12 if key in ("tab", "esc") else 0.08)
-        pydirectinput.keyUp(key)
+        """Gửi đồng thời cả Virtual-Key (wVk) + Hardware ScanCode (wScan) qua SendInput."""
+        key_map = {
+            "tab": (0x09, 0x0F, 0.14),
+            "esc": (0x1B, 0x01, 0.12),
+            "e": (0x45, 0x12, 0.08),
+        }
+        if key not in key_map:
+            pydirectinput.keyDown(key)
+            time.sleep(0.08)
+            pydirectinput.keyUp(key)
+            return
+
+        vk, scan, hold = key_map[key]
+        KEYEVENTF_KEYUP = 0x0002
+        inp_down = INPUT(type=1)
+        inp_down.union.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0, time=0, dwExtraInfo=0)
+        inp_up = INPUT(type=1)
+        inp_up.union.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
+        time.sleep(hold)
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
 
 
 def load_config() -> dict:
@@ -193,26 +245,28 @@ def save_config(cfg: dict) -> None:
 
 
 class ScreenSnipper(tk.Toplevel):
-    """Transparent fullscreen overlay to drag-select a screen region."""
+    """Transparent overlay covering the target monitor to drag-select a screen region."""
 
-    def __init__(self, master, title_text: str, on_done):
+    def __init__(self, master, title_text: str, mon: dict, on_done):
         super().__init__(master)
+        self.mon = mon
         self.on_done = on_done
         self.start_x = 0
         self.start_y = 0
         self.rect_id = None
 
-        self.attributes("-fullscreen", True)
+        w, h, lx, ty = mon["width"], mon["height"], mon["left"], mon["top"]
+        self.overrideredirect(True)
+        self.geometry(f"{w}x{h}+{lx}+{ty}")
         self.attributes("-topmost", True)
         self.attributes("-alpha", 0.30)
         self.configure(bg="black", cursor="crosshair")
-        self.overrideredirect(True)
 
         self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
 
         self.canvas.create_text(
-            self.winfo_screenwidth() // 2,
+            w // 2,
             40,
             text=f"{title_text}  (Kéo chuột để chọn, nhấn ESC để hủy)",
             fill="#00ff88",
@@ -225,8 +279,8 @@ class ScreenSnipper(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self._cancel())
 
     def _on_press(self, event):
-        self.start_x = event.x_root
-        self.start_y = event.y_root
+        self.start_x = event.x
+        self.start_y = event.y
         if self.rect_id:
             self.canvas.delete(self.rect_id)
         self.rect_id = self.canvas.create_rectangle(
@@ -236,16 +290,21 @@ class ScreenSnipper(tk.Toplevel):
 
     def _on_drag(self, event):
         if self.rect_id:
-            self.canvas.coords(self.rect_id, self.start_x, self.start_y, event.x_root, event.y_root)
+            self.canvas.coords(self.rect_id, self.start_x, self.start_y, event.x, event.y)
 
     def _on_release(self, event):
-        x1 = min(self.start_x, event.x_root)
-        y1 = min(self.start_y, event.y_root)
-        x2 = max(self.start_x, event.x_root)
-        y2 = max(self.start_y, event.y_root)
+        x1 = min(self.start_x, event.x)
+        y1 = min(self.start_y, event.y)
+        x2 = max(self.start_x, event.x)
+        y2 = max(self.start_y, event.y)
         self.destroy()
         if x2 - x1 >= 10 and y2 - y1 >= 10:
-            self.on_done({"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1})
+            self.on_done({
+                "left": self.mon["left"] + x1,
+                "top": self.mon["top"] + y1,
+                "width": x2 - x1,
+                "height": y2 - y1,
+            })
 
     def _cancel(self):
         self.destroy()
@@ -285,7 +344,7 @@ class AutoChopApp(ctk.CTk):
         self._build_ui()
         self._load_templates()
         self._register_hotkeys()
-        self._log("Sẵn sàng. Bấm F3 để bật Auto, F4 để test kéo gỗ.")
+        self._log("Sẵn sàng. Bấm F3 để bật Auto, F10 để test kéo gỗ.")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
@@ -326,6 +385,20 @@ class AutoChopApp(ctk.CTk):
                 command=self._elevate_admin,
             ).pack(side="right")
 
+        self.mon_btn = ctk.CTkButton(
+            header_row,
+            text=self._mon_btn_text(),
+            width=92,
+            height=24,
+            corner_radius=6,
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#232833",
+            hover_color="#323949",
+            text_color="#7bed9f",
+            command=self._cycle_monitor,
+        )
+        self.mon_btn.pack(side="right", padx=(0, 6))
+
         # ── Status & Stats Card ─────────────────────────────────────────────
         status_card = ctk.CTkFrame(
             container, fg_color="#1a1d24", border_width=1, border_color="#2a2f3a", corner_radius=10
@@ -342,7 +415,7 @@ class AutoChopApp(ctk.CTk):
 
         self.info_label = ctk.CTkLabel(
             status_card,
-            text="Khớp E: --  |  Chặt xong: 0  |  Vứt: 0  |  E: 0",
+            text="E: --  |  Túi đầy: --  |  Cây: 0  |  Vứt: 0",
             font=("Segoe UI", 12),
             text_color="#7f8c8d",
         )
@@ -368,7 +441,7 @@ class AutoChopApp(ctk.CTk):
 
         ctk.CTkButton(
             action_row,
-            text="Test Vứt\n(F4)",
+            text="Test Vứt\n(F10)",
             height=42,
             corner_radius=10,
             font=("Segoe UI", 11, "bold"),
@@ -539,6 +612,11 @@ class AutoChopApp(ctk.CTk):
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
         print(line, flush=True)
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
         self.log_lines.append(line)
         text = "\n".join(self.log_lines)
         try:
@@ -625,9 +703,53 @@ class AutoChopApp(ctk.CTk):
         self.attributes("-topmost", self.cfg["always_on_top"])
         save_config(self.cfg)
 
+    def _mon_btn_text(self) -> str:
+        idx = int(self.cfg.get("monitor_idx", 0))
+        return "Màn: Tự động" if idx == 0 else f"Màn hình {idx}"
+
+    def _cycle_monitor(self):
+        with mss.MSS() as sct:
+            n_mons = max(1, len(sct.monitors) - 1)
+            cur = int(self.cfg.get("monitor_idx", 0))
+            nxt = (cur + 1) % (n_mons + 1)
+            self.cfg["monitor_idx"] = nxt
+            self.cfg["region"] = None
+            save_config(self.cfg)
+            self.mon_btn.configure(text=self._mon_btn_text())
+            self.region_btn.configure(text=self._region_btn_text())
+            mon = self._get_game_monitor(sct)
+            self._log(f"Đổi sang {self._mon_btn_text()} ({mon['width']}x{mon['height']} tại x={mon['left']})")
+
+    def _get_game_monitor(self, sct: mss.MSS) -> dict:
+        mons = sct.monitors[1:]
+        if not mons:
+            return sct.monitors[0]
+        idx = int(self.cfg.get("monitor_idx", 0))
+        if 1 <= idx <= len(mons):
+            return mons[idx - 1]
+
+        # Tự động: ưu tiên màn hình đang chứa cửa sổ FiveM (grcWindow)
+        hwnd = WinInput.find_game_hwnd()
+        if hwnd:
+            rect = (ctypes.c_long * 4)()
+            if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                cx = (rect[0] + rect[2]) // 2
+                cy = (rect[1] + rect[3]) // 2
+                for m in mons:
+                    if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
+                        return m
+
+        # Nếu FiveM chưa bật: ưu tiên màn hình chính (is_primary=True hoặc tọa độ 0,0)
+        for m in mons:
+            if m.get("is_primary") or (m["left"] == 0 and m["top"] == 0):
+                return m
+        return mons[0]
+
     def _select_scan_region(self):
         self.withdraw()
-        self.after(150, lambda: ScreenSnipper(self, "Chọn vùng chứa chữ [E] CHẶT CÂY", self._on_region_selected))
+        with mss.MSS() as sct:
+            mon = self._get_game_monitor(sct)
+        self.after(150, lambda m=mon: ScreenSnipper(self, "Chọn vùng chứa chữ [E] CHẶT CÂY", m, self._on_region_selected))
 
     def _on_region_selected(self, region: dict):
         self.cfg["region"] = region
@@ -642,7 +764,9 @@ class AutoChopApp(ctk.CTk):
 
     def _capture_new_template(self):
         self.withdraw()
-        self.after(150, lambda: ScreenSnipper(self, "Kéo chọn sát chữ [E] CHẶT CÂY", self._on_template_captured))
+        with mss.MSS() as sct:
+            mon = self._get_game_monitor(sct)
+        self.after(150, lambda m=mon: ScreenSnipper(self, "Kéo chọn sát chữ [E] CHẶT CÂY", m, self._on_template_captured))
 
     def _on_template_captured(self, region: dict):
         with mss.MSS() as sct:
@@ -653,21 +777,26 @@ class AutoChopApp(ctk.CTk):
         self.deiconify()
 
     def _register_hotkeys(self):
-        try:
-            keyboard.add_hotkey("f3", lambda: self.after(0, self.toggle_running))
-            keyboard.add_hotkey("f4", lambda: self.after(0, self._test_drop_async))
-        except Exception:
-            pass
+        # suppress=True chặn F10 kích hoạt thanh Menu ẩn của Windows làm đứng phím trong FiveM!
+        for hk, cb in (("f3", self.toggle_running), ("f10", self._test_drop_async)):
+            try:
+                keyboard.add_hotkey(hk, lambda fn=cb: self.after(0, fn), suppress=True)
+            except Exception:
+                try:
+                    keyboard.add_hotkey(hk, lambda fn=cb: self.after(0, fn))
+                except Exception:
+                    pass
 
     def _test_drop_async(self):
         if self.dropping:
             return
 
         def _run():
-            time.sleep(0.35)  # Đợi nhả F4
+            time.sleep(0.35)  # Đợi nhả F10
             with mss.MSS() as sct:
+                mon = self._get_game_monitor(sct)
                 self._handle_full_bag(
-                    sct, sct.monitors[1], self.cfg["multi_scale"]
+                    sct, mon, self.cfg["multi_scale"], cancel_ev=threading.Event()
                 )
             self._set_status(
                 "Trạng thái: Đang quét..." if self.running else "Trạng thái: Test vứt xong!",
@@ -707,7 +836,10 @@ class AutoChopApp(ctk.CTk):
 
     @staticmethod
     def _match_pos(
-        screen_gray: np.ndarray, tpl: np.ndarray, multi_scale: bool
+        screen_gray: np.ndarray,
+        tpl: np.ndarray,
+        multi_scale: bool,
+        max_bg_mean: float | None = None,
     ) -> tuple[float, int, int]:
         sh, sw = screen_gray.shape
         th, tw = tpl.shape
@@ -716,7 +848,10 @@ class AutoChopApp(ctk.CTk):
                 return 0.0, 0, 0
             res = cv2.matchTemplate(screen_gray, tpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            return float(max_val), max_loc[0] + tw // 2, max_loc[1] + th // 2
+            x0, y0 = max_loc
+            if max_bg_mean is not None and float(screen_gray[y0 : y0 + th, x0 : x0 + tw].mean()) > max_bg_mean:
+                return 0.0, 0, 0
+            return float(max_val), x0 + tw // 2, y0 + th // 2
 
         best = 0.0
         best_cx, best_cy = 0, 0
@@ -727,44 +862,55 @@ class AutoChopApp(ctk.CTk):
             resized = tpl if scale == 1.0 else cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
             res = cv2.matchTemplate(screen_gray, resized, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            x0, y0 = max_loc
+            if max_bg_mean is not None and float(screen_gray[y0 : y0 + nh, x0 : x0 + nw].mean()) > max_bg_mean:
+                continue
             if max_val > best:
                 best = float(max_val)
-                best_cx = max_loc[0] + nw // 2
-                best_cy = max_loc[1] + nh // 2
+                best_cx = x0 + nw // 2
+                best_cy = y0 + nh // 2
         return best, best_cx, best_cy
 
-    def _is_bag_open(self, sct: mss.MSS, bag_region: dict, use_ms: bool) -> bool:
+    def _bag_open_score(self, sct: mss.MSS, bag_region: dict, use_ms: bool) -> float:
         if self.bag_open_template_gray is None:
-            return False
+            return 0.0
         raw = np.array(sct.grab(bag_region))
         gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
         score, _, _ = self._match_pos(gray, self.bag_open_template_gray, use_ms)
-        return score >= 0.70
+        return score
+
+    def _is_bag_open(self, sct: mss.MSS, bag_region: dict, use_ms: bool) -> bool:
+        return self._bag_open_score(sct, bag_region, use_ms) >= 0.58
 
     @staticmethod
     def _find_empty_ground_slot(
         sct: mss.MSS, full_screen: dict, skip_indices: set[int]
     ) -> tuple[int, int, int]:
-        """Scan 2x10 ĐỒ DƯỚI ĐẤT slots and pick the first truly empty slot (pixel std < 4.5)."""
+        """Scan 2x10 ĐỒ DƯỚI ĐẤT slots using adaptive pixel std so snow/day/night all work."""
         raw = np.array(sct.grab(full_screen))
         gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
         w, h = full_screen["width"], full_screen["height"]
         pad = max(14, int(w * 0.013))
 
+        slots = []
         idx = 0
         for y_pct in GROUND_SLOTS_Y_PCT:
             cy = int(h * y_pct)
             for x_pct in GROUND_SLOTS_X_PCT:
                 cx = int(w * x_pct)
-                if idx not in skip_indices:
-                    y1, y2 = max(0, cy - pad), min(h, cy + pad)
-                    x1, x2 = max(0, cx - pad), min(w, cx + pad)
-                    patch = gray[y1:y2, x1:x2]
-                    if patch.size > 0 and float(patch.std()) < 4.5:
-                        return idx, full_screen["left"] + cx, full_screen["top"] + cy
+                y1, y2 = max(0, cy - pad), min(h, cy + pad)
+                x1, x2 = max(0, cx - pad), min(w, cx + pad)
+                patch = gray[y1:y2, x1:x2]
+                s_val = float(patch.std()) if patch.size > 0 else 99.0
+                slots.append((idx, cx, cy, s_val))
                 idx += 1
 
-        # Fallback: first slot not skipped
+        min_std = min((s[3] for s in slots), default=0.0)
+        empty_limit = max(9.0, min_std + 6.0)
+        for s_idx, cx, cy, s_val in slots:
+            if s_idx not in skip_indices and s_val <= empty_limit:
+                return s_idx, full_screen["left"] + cx, full_screen["top"] + cy
+
         fallback_idx = next((i for i in range(20) if i not in skip_indices), 0)
         r, c = divmod(fallback_idx, 10)
         return (
@@ -773,21 +919,35 @@ class AutoChopApp(ctk.CTk):
             full_screen["top"] + int(h * GROUND_SLOTS_Y_PCT[r]),
         )
 
-    def _handle_full_bag(self, sct: mss.MSS, full_screen: dict, multi_scale: bool):
+    def _handle_full_bag(
+        self,
+        sct: mss.MSS,
+        full_screen: dict,
+        multi_scale: bool,
+        cancel_ev: threading.Event | None = None,
+    ):
+        if cancel_ev is None:
+            cancel_ev = self.stop_event
         if not self.drop_lock.acquire(blocking=False):
             return
         self.dropping = True
         user32 = ctypes.windll.user32
-        prev_hwnd = user32.GetForegroundWindow()
         my_hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+        prev_hwnd = user32.GetForegroundWindow()
+        # Nếu người chơi ĐANG ở trong game (prev_hwnd != my_hwnd) thì giữ nguyên, không bao giờ cướp focus sang cửa sổ khác!
+        if prev_hwnd and prev_hwnd != my_hwnd:
+            game_hwnd = prev_hwnd
+        else:
+            game_hwnd = WinInput.find_game_hwnd()
+            if game_hwnd:
+                WinInput.focus_window(game_hwnd)
 
-        self._set_status("Trạng thái: Đang ẩn tool & kéo gỗ...", "#e67e22")
+        self._set_status("Trạng thái: Chuyển vào game & kéo gỗ...", "#e67e22")
         self.after(0, self.withdraw)
-        time.sleep(0.18)
+        time.sleep(0.25)
 
         try:
             w, h = full_screen["width"], full_screen["height"]
-            # Quét TÚI QUẦN + BA LÔ (bên trái màn hình)
             bag_region = {
                 "left": full_screen["left"] + int(w * 0.12),
                 "top": full_screen["top"] + int(h * 0.12),
@@ -795,28 +955,36 @@ class AutoChopApp(ctk.CTk):
                 "height": int(h * 0.72),
             }
             use_ms = multi_scale or (w != 1920)
-            wood_thresh = 0.68
+            wood_thresh = 0.62
 
             # 1) Kiểm tra TÚI QUẦN đã mở chưa; nếu chưa thì bấm Tab (thử tối đa 2 lần)
-            bag_is_open = self._is_bag_open(sct, bag_region, use_ms)
+            last_bscore = self._bag_open_score(sct, bag_region, use_ms)
+            bag_is_open = last_bscore >= 0.58
             for tab_try in range(2):
-                if bag_is_open or self.stop_event.is_set():
+                if bag_is_open or cancel_ev.is_set():
                     break
                 self._log(f"Bấm Tab mở túi (lần {tab_try + 1})...")
                 WinInput.press_key("tab")
-                deadline = time.perf_counter() + 1.4
-                while time.perf_counter() < deadline and not self.stop_event.is_set():
-                    if self._is_bag_open(sct, bag_region, use_ms):
+                deadline = time.perf_counter() + 1.5
+                while time.perf_counter() < deadline and not cancel_ev.is_set():
+                    last_bscore = self._bag_open_score(sct, bag_region, use_ms)
+                    if last_bscore >= 0.58:
                         bag_is_open = True
                         break
-                    self.stop_event.wait(0.12)
+                    cancel_ev.wait(0.12)
 
             if not bag_is_open:
-                self._log("Lỗi: Túi không mở! Bấm '⚠ Chạy Admin' hoặc click vào game.")
-                self._set_status("Lỗi: Túi chưa mở (hãy Chạy Admin)!", "#ff5555")
+                fg_now = user32.GetForegroundWindow()
+                self._log(f"Lỗi: Túi chưa mở (khớp={last_bscore:.2f}, fg={WinInput.hwnd_info(fg_now)})")
+                try:
+                    dbg = np.array(sct.grab(bag_region))[:, :, :3]
+                    cv2.imwrite(str(APP_DIR / "debug_last_fail.png"), dbg)
+                except Exception:
+                    pass
+                self._set_status("Lỗi: Túi chưa mở! Xem dòng log bên dưới.", "#ff5555")
                 return
 
-            if self.stop_event.wait(0.20):
+            if cancel_ev.wait(0.20):
                 return
 
             # 2) Quét & kéo từng loại gỗ sang ô TRỐNG ở ĐỒ DƯỚI ĐẤT, có xác minh sau khi kéo
@@ -824,7 +992,7 @@ class AutoChopApp(ctk.CTk):
             dropped_stacks = 0
 
             for _ in range(10):
-                if self.stop_event.is_set():
+                if cancel_ev.is_set():
                     break
                 raw = np.array(sct.grab(bag_region))
                 gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
@@ -846,7 +1014,7 @@ class AutoChopApp(ctk.CTk):
                     self._log(f"Kéo {w_name} ({w_score:.2f}) → ô #{slot_idx + 1} ĐỒ DƯỚI ĐẤT")
                     WinInput.drag_smooth(wx, wy, dx, dy)
                     used_slots.add(slot_idx)
-                    if self.stop_event.wait(0.35):
+                    if cancel_ev.wait(0.35):
                         return
 
                     # Xác minh xem khúc gỗ tại vị trí cũ đã biến mất chưa
@@ -871,18 +1039,15 @@ class AutoChopApp(ctk.CTk):
             # 3) Đóng túi đồ bằng ESC (chỉ khi túi chắc chắn đang mở)
             if self._is_bag_open(sct, bag_region, use_ms):
                 WinInput.press_key("esc")
-                self.stop_event.wait(0.35)
+                cancel_ev.wait(0.35)
             self._log(f"Xong! Đã vứt {dropped_stacks} ô gỗ và đóng túi.")
         finally:
             self.dropping = False
             self.drop_lock.release()
             self.after(0, self.deiconify)
-            if prev_hwnd and prev_hwnd != my_hwnd:
-                time.sleep(0.10)
-                try:
-                    user32.SetForegroundWindow(prev_hwnd)
-                except Exception:
-                    pass
+            if game_hwnd:
+                time.sleep(0.12)
+                WinInput.focus_window(game_hwnd)
 
     def _scan_loop(self):
         last_e_time = 0.0
@@ -899,7 +1064,7 @@ class AutoChopApp(ctk.CTk):
         with mss.MSS() as sct:
             while not self.stop_event.is_set():
                 t0 = time.perf_counter()
-                full_screen = sct.monitors[1]
+                full_screen = self._get_game_monitor(sct)
                 w, h = full_screen["width"], full_screen["height"]
                 threshold = self.cfg["threshold"]
                 cooldown = self.cfg["cooldown"]
@@ -914,12 +1079,12 @@ class AutoChopApp(ctk.CTk):
                     "width": int(w * 0.20),
                     "height": int(h * 0.24),
                 }
-                # ROI 2: Thanh ĐANG CHẶT CÂY + thông báo TÚI ĐỒ ĐÃ ĐẦY (cùng vùng đáy giữa!)
+                # ROI 2: Thanh ĐANG CHẶT CÂY + thông báo TÚI ĐỒ ĐÃ ĐẦY (quét rộng 50% dưới giữa để bắt cả thông báo xếp chồng lên cao!)
                 roi_bottom = {
-                    "left": full_screen["left"] + int(w * 0.30),
-                    "top": full_screen["top"] + int(h * 0.85),
-                    "width": int(w * 0.40),
-                    "height": int(h * 0.15),
+                    "left": full_screen["left"] + int(w * 0.25),
+                    "top": full_screen["top"] + int(h * 0.50),
+                    "width": int(w * 0.50),
+                    "height": int(h * 0.50),
                 }
 
                 score_e = 0.0
@@ -927,13 +1092,15 @@ class AutoChopApp(ctk.CTk):
                 score_full = 0.0
                 try:
                     gray_e = cv2.cvtColor(np.array(sct.grab(roi_e)), cv2.COLOR_BGRA2GRAY)
-                    score_e, _, _ = self._match_pos(gray_e, self.template_gray, multi_scale)
+                    # Ô [E] CHẶT CÂY có nền đen mờ (mean ~ 35-65), lọc bỏ tuyết trắng (mean > 120)
+                    score_e, _, _ = self._match_pos(gray_e, self.template_gray, multi_scale, max_bg_mean=120.0)
 
                     gray_bot = cv2.cvtColor(np.array(sct.grab(roi_bottom)), cv2.COLOR_BGRA2GRAY)
                     if self.chopping_template_gray is not None:
-                        score_chop, _, _ = self._match_pos(gray_bot, self.chopping_template_gray, multi_scale)
+                        score_chop, _, _ = self._match_pos(gray_bot, self.chopping_template_gray, multi_scale, max_bg_mean=140.0)
                     if auto_drop and self.full_template_gray is not None and self.wood_templates:
-                        score_full, _, _ = self._match_pos(gray_bot, self.full_template_gray, multi_scale)
+                        # Ô TÚI ĐỒ ĐÃ ĐẦY luôn là hộp đen (mean ~ 41), lọc bỏ hoàn toàn tuyết trắng (mean > 115)
+                        score_full, _, _ = self._match_pos(gray_bot, self.full_template_gray, multi_scale, max_bg_mean=115.0)
                 except Exception:
                     pass
 
@@ -955,9 +1122,9 @@ class AutoChopApp(ctk.CTk):
                 status_text = "Trạng thái: Đang chặt cây..." if was_chopping else "Trạng thái: Đang quét..."
                 status_color = "#3498db" if was_chopping else "#2ecc71"
 
-                # 1) Ưu tiên xử lý TÚI ĐỒ ĐÃ ĐẦY
+                # 1) Ưu tiên xử lý TÚI ĐỒ ĐÃ ĐẦY (đã lọc nền tối < 115 nên chống 100% báo nhầm trên tuyết)
                 if auto_drop and self.full_template_gray is not None and self.wood_templates:
-                    if score_full >= 0.62:
+                    if score_full >= 0.68:
                         full_miss_count = 0
                         should_drop = (not was_full_visible) and (now - last_full_time >= 3.5)
                         was_full_visible = True
@@ -997,12 +1164,12 @@ class AutoChopApp(ctk.CTk):
                 try:
                     self.after(
                         0,
-                        lambda st=status_text, sc=status_color, se=score_e, tc=self.tree_count, dc=self.drop_count, ec=self.press_count: (
+                        lambda st=status_text, sc=status_color, se=score_e, sf=score_full, tc=self.tree_count, dc=self.drop_count: (
                             self.status_label.configure(text=st, text_color=sc)
                             if (self.running and not self.dropping)
                             else None,
                             self.info_label.configure(
-                                text=f"Khớp E: {se:.2f}  |  Cây: {tc}  |  Vứt: {dc}  |  E: {ec}"
+                                text=f"E: {se:.2f}  |  Túi đầy: {sf:.2f}  |  Cây: {tc}  |  Vứt: {dc}"
                             ),
                         ),
                     )
@@ -1022,6 +1189,28 @@ class AutoChopApp(ctk.CTk):
         self.destroy()
 
 
+def _ensure_single_instance():
+    """Tự đóng bản Auto Chặt Cây cũ nếu đang chạy ngầm để tránh 2 cửa sổ đè nhau."""
+    my_pid = os.getpid()
+    if PID_PATH.exists():
+        try:
+            old_pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+            if old_pid and old_pid != my_pid:
+                PROCESS_TERMINATE = 0x0001
+                h_proc = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, old_pid)
+                if h_proc:
+                    ctypes.windll.kernel32.TerminateProcess(h_proc, 0)
+                    ctypes.windll.kernel32.CloseHandle(h_proc)
+                    time.sleep(0.25)
+        except Exception:
+            pass
+    try:
+        PID_PATH.write_text(str(my_pid), encoding="utf-8")
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _ensure_single_instance()
     app = AutoChopApp()
     app.mainloop()

@@ -1,11 +1,16 @@
 {
-  "threshold": 0.72,
-  "cooldown": 1.2,
+  "threshold": 0.56,
+  "cooldown": 0.3,
   "scan_interval": 0.1,
   "once_per_appear": true,
   "auto_drop_full": true,
-  "multi_scale": false,
+  "multi_scale": true,
   "always_on_top": true,
-  "monitor_index": 2,
-  "region": null
+  "monitor_idx": 0,
+  "region": {
+    "left": 0,
+    "top": 0,
+    "width": 1919,
+    "height": 1079
+  }
 }
