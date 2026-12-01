@@ -15,6 +15,7 @@ import pydirectinput
 from .win32_utils import (
     BaseTurnWorker,
     create_mss,
+    find_fivem_window,
     user32,
 )
 
@@ -29,6 +30,7 @@ CHOPPING_TEMPLATE_PATH = ASSET_DIR / "template_chopping.png"
 WOOD1_TEMPLATE_PATH = ASSET_DIR / "template_wood1.png"
 WOOD2_TEMPLATE_PATH = ASSET_DIR / "template_wood2.png"
 CONFIG_PATH = ASSET_DIR / "config.json"
+SCAN_CHECK_PATH = ASSET_DIR / "last_scan_check.png"
 
 DEFAULT_CONFIG = {
     "threshold": 0.65,
@@ -214,31 +216,49 @@ def save_chat_cay_config(cfg: dict) -> None:
         pass
 
 
-def get_chat_cay_monitor(sct, cfg: dict) -> dict:
-    """0 = Tự động (ưu tiên màn chứa FiveM grcWindow, fallback màn chính), 1..N = màn cụ thể."""
+def get_chat_cay_monitor_and_index(sct, cfg: dict) -> tuple[int, dict]:
+    """Trả về (mon_idx_1_based, mon_dict) đang được chọn hoặc chứa vùng quét/cửa sổ FiveM."""
     mons = sct.monitors[1:]
     if not mons:
-        return sct.monitors[0]
+        return 1, sct.monitors[0]
+
+    # Nếu người dùng đã kéo chọn vùng quét cụ thể -> ưu tiên đúng màn hình chứa tâm vùng đó!
+    custom_reg = cfg.get("region")
+    if custom_reg and custom_reg.get("width", 0) >= 15 and custom_reg.get("height", 0) >= 15:
+        rcx = custom_reg["left"] + custom_reg["width"] // 2
+        rcy = custom_reg["top"] + custom_reg["height"] // 2
+        for i, m in enumerate(mons, start=1):
+            if m["left"] <= rcx < m["left"] + m["width"] and m["top"] <= rcy < m["top"] + m["height"]:
+                return i, m
 
     idx = int(cfg.get("monitor_idx", 0) or 0)
     if 1 <= idx <= len(mons):
-        return mons[idx - 1]
+        return idx, mons[idx - 1]
 
-    # Tự động: ưu tiên màn hình đang chứa cửa sổ FiveM (grcWindow)
+    # Tự động: ưu tiên màn hình đang chứa cửa sổ FiveM (grcWindow hoặc cửa sổ FiveM)
     hwnd = WinInput.find_game_hwnd()
+    if not hwnd:
+        found_hwnd, _ = find_fivem_window()
+        hwnd = found_hwnd or 0
     if hwnd:
         rect = (ctypes.c_long * 4)()
         if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             cx = (rect[0] + rect[2]) // 2
             cy = (rect[1] + rect[3]) // 2
-            for m in mons:
+            for i, m in enumerate(mons, start=1):
                 if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
-                    return m
+                    return i, m
 
-    for m in mons:
+    for i, m in enumerate(mons, start=1):
         if m.get("is_primary") or (m["left"] == 0 and m["top"] == 0):
-            return m
-    return mons[0]
+            return i, m
+    return 1, mons[0]
+
+
+def get_chat_cay_monitor(sct, cfg: dict) -> dict:
+    """0 = Tự động (ưu tiên màn chứa vùng chọn / FiveM / màn chính), 1..N = màn cụ thể."""
+    _, mon = get_chat_cay_monitor_and_index(sct, cfg)
+    return mon
 
 
 class ChatCayTurnWorker(BaseTurnWorker):
@@ -250,12 +270,14 @@ class ChatCayTurnWorker(BaseTurnWorker):
         on_hide_ui: Optional[Callable[[], None]] = None,
         on_show_ui: Optional[Callable[[], None]] = None,
         get_hub_hwnd: Optional[Callable[[], int]] = None,
+        on_scan_preview: Optional[Callable[[np.ndarray, str], None]] = None,
     ):
         super().__init__(on_log, on_status)
         self.cfg = cfg
         self.on_hide_ui = on_hide_ui
         self.on_show_ui = on_show_ui
         self.get_hub_hwnd = get_hub_hwnd
+        self.on_scan_preview = on_scan_preview
 
         self.dropping = False
         self.drop_lock = threading.Lock()
@@ -556,6 +578,89 @@ class ChatCayTurnWorker(BaseTurnWorker):
 
         threading.Thread(target=_run_test, daemon=True).start()
 
+    def get_roi_e(self, full_screen: dict) -> dict:
+        """Lấy đúng vùng quét [E] người dùng đã chọn, hoặc vùng mặc định bên phải màn hình game."""
+        custom_reg = self.cfg.get("region")
+        if custom_reg and custom_reg.get("width", 0) >= 15 and custom_reg.get("height", 0) >= 15:
+            return dict(custom_reg)
+        w, h = full_screen["width"], full_screen["height"]
+        return {
+            "left": full_screen["left"] + int(w * 0.76),
+            "top": full_screen["top"] + int(h * 0.36),
+            "width": int(w * 0.24),
+            "height": int(h * 0.30),
+        }
+
+    def capture_scan_preview(self, sct=None) -> Optional[np.ndarray]:
+        """Chụp 1 tấm ảnh màn hình đang quét (vẽ khung xanh lá quanh vùng [E]) + trả về ảnh cắt vùng [E]."""
+        own_sct = sct is None
+        if own_sct:
+            sct = create_mss()
+        try:
+            mon_idx, full_screen = get_chat_cay_monitor_and_index(sct, self.cfg)
+            roi_e = self.get_roi_e(full_screen)
+
+            full_bgr = np.array(sct.grab(full_screen))[:, :, :3].copy()
+            roi_bgr = np.array(sct.grab(roi_e))[:, :, :3].copy()
+
+            # Tính thử điểm khớp E ngay trên tấm ảnh vừa chụp
+            score_e = 0.0
+            cx = cy = 0
+            if self.template_gray is not None:
+                gray_e = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+                score_e, cx, cy = self._match_pos(
+                    gray_e, self.template_gray, bool(self.cfg.get("multi_scale", False)), max_bg_mean=120.0
+                )
+                if score_e >= 0.45:
+                    th, tw = self.template_gray.shape
+                    tx1, ty1 = max(0, cx - tw // 2), max(0, cy - th // 2)
+                    tx2, ty2 = min(roi_bgr.shape[1] - 1, tx1 + tw), min(roi_bgr.shape[0] - 1, ty1 + th)
+                    cv2.rectangle(roi_bgr, (tx1, ty1), (tx2, ty2), (0, 230, 255), 2)
+
+            # Vẽ khung xanh lá đậm quanh vùng quét [E] lên ảnh toàn màn hình để người dùng mở xem trực quan
+            fh, fw = full_bgr.shape[:2]
+            rx1 = max(2, min(fw - 3, roi_e["left"] - full_screen["left"]))
+            ry1 = max(2, min(fh - 3, roi_e["top"] - full_screen["top"]))
+            rx2 = max(rx1 + 4, min(fw - 2, rx1 + roi_e["width"]))
+            ry2 = max(ry1 + 4, min(fh - 2, ry1 + roi_e["height"]))
+            cv2.rectangle(full_bgr, (rx1, ry1), (rx2, ry2), (0, 255, 110), 4)
+            if score_e >= 0.45 and self.template_gray is not None:
+                th, tw = self.template_gray.shape
+                fx1 = max(0, rx1 + cx - tw // 2)
+                fy1 = max(0, ry1 + cy - th // 2)
+                cv2.rectangle(full_bgr, (fx1, fy1), (fx1 + tw, fy1 + th), (0, 230, 255), 3)
+
+            banner = (
+                f"MAN {mon_idx} | VUNG QUET [E]: {roi_e['width']}x{roi_e['height']} "
+                f"@ ({roi_e['left']},{roi_e['top']}) | KHOP E: {score_e:.2f}"
+            )
+            bx = max(12, min(rx1, fw - 680))
+            by = ry1 - 12 if ry1 > 44 else min(fh - 16, ry2 + 28)
+            cv2.putText(full_bgr, banner, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (0, 0, 0), 4)
+            cv2.putText(full_bgr, banner, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (0, 255, 110), 2)
+
+            ASSET_DIR.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(SCAN_CHECK_PATH), full_bgr)
+
+            pill_info = f"Màn {mon_idx} • {roi_e['width']}x{roi_e['height']} • Khớp:{score_e:.2f}"
+            self.on_log(
+                f"[Chặt Cây] Ảnh kiểm tra vùng quét: Màn {mon_idx} ({full_screen['width']}x{full_screen['height']}, "
+                f"x={full_screen['left']}) | Vùng E=({roi_e['left']},{roi_e['top']} {roi_e['width']}x{roi_e['height']}) "
+                f"| Khớp={score_e:.2f} (Bấm 'Xem ảnh lớn' để kiểm tra)"
+            )
+            if self.on_scan_preview:
+                self.on_scan_preview(roi_bgr, pill_info)
+            return roi_bgr
+        except Exception as exc:
+            self.on_log(f"[!] Không chụp được ảnh kiểm tra: {exc}")
+            return None
+        finally:
+            if own_sct:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
+
     def _run(self) -> None:
         self.on_log("[Chặt Cây] Bắt đầu quét siêu tốc (<25ms) - thấy [E] là chặt ngay!")
         self._emit_status("Đang quét siêu tốc [E] CHẶT CÂY...", "#2ecc71", 0.0, 0.0)
@@ -575,6 +680,9 @@ class ChatCayTurnWorker(BaseTurnWorker):
         full_miss_count = 0
 
         with create_mss() as sct:
+            # Chụp ngay 1 tấm ảnh kiểm tra khi vừa BẬT turn (F3) để biết chắc đã quét đúng màn & đúng chỗ chưa!
+            self.capture_scan_preview(sct)
+
             while not self.stop_event.is_set():
                 t0 = time.perf_counter()
                 full_screen = get_chat_cay_monitor(sct, self.cfg)
@@ -585,17 +693,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 multi_scale = self.cfg["multi_scale"]
                 auto_drop = self.cfg.get("auto_drop_full", True)
 
-                # Nếu người dùng lỡ kéo vùng quét to gần hết màn hình (>70%) làm chậm, tự thu về vùng phải chuẩn siêu tốc!
-                custom_reg = self.cfg.get("region")
-                if custom_reg and custom_reg["width"] < int(w * 0.70) and custom_reg["height"] < int(h * 0.70):
-                    roi_e = custom_reg
-                else:
-                    roi_e = {
-                        "left": full_screen["left"] + int(w * 0.76),
-                        "top": full_screen["top"] + int(h * 0.36),
-                        "width": int(w * 0.24),
-                        "height": int(h * 0.30),
-                    }
+                roi_e = self.get_roi_e(full_screen)
 
                 # BƯỚC 1 (ƯU TIÊN SỐ 1 - ~3ms): Quét [E] CHẶT CÂY & BẤM NGAY LẬP TỨC!
                 score_e = 0.0

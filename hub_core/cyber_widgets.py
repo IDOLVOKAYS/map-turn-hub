@@ -795,7 +795,9 @@ class ScreenSnipper(QWidget):
 
         target_geom = QRect(monitor["left"], monitor["top"], monitor["width"], monitor["height"])
         self._dpr = 1.0
-        for scr in QGuiApplication.screens():
+        screens = QGuiApplication.screens()
+        matched = False
+        for scr in screens:
             g = scr.geometry()
             dpr = scr.devicePixelRatio()
             phys_w = int(round(g.width() * dpr))
@@ -803,11 +805,22 @@ class ScreenSnipper(QWidget):
             if abs(g.x() - monitor["left"]) <= 4 and abs(g.y() - monitor["top"]) <= 4:
                 target_geom = g
                 self._dpr = dpr
+                matched = True
                 break
             if phys_w == monitor["width"] and phys_h == monitor["height"] and g.x() == monitor["left"]:
                 target_geom = g
                 self._dpr = dpr
+                matched = True
                 break
+
+        # Fallback: match by left-to-right spatial order if DPI virtual desktop shifts logical x/y
+        if not matched and screens:
+            mon_order = monitor.get("_spatial_rank")
+            if mon_order is not None and 0 <= mon_order < len(screens):
+                scr_sorted = sorted(screens, key=lambda s: (s.geometry().x(), s.geometry().y()))
+                scr = scr_sorted[mon_order]
+                target_geom = scr.geometry()
+                self._dpr = scr.devicePixelRatio()
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -843,7 +856,7 @@ class ScreenSnipper(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
             self._end = event.position().toPoint()
-            rect = QRect(self._start, self._end).normalized()
+            rect = QRect(self._start, self._end).normalized().intersected(self.rect())
             self.close()
 
             phys_x = self.monitor["left"] + int(round(rect.x() * self._dpr))
