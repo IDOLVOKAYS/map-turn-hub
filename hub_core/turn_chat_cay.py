@@ -16,7 +16,9 @@ from .win32_utils import (
     BaseTurnWorker,
     create_mss,
     find_fivem_window,
+    resolve_fivem_viewport,
     user32,
+    validate_custom_region,
 )
 
 pydirectinput.PAUSE = 0
@@ -33,7 +35,7 @@ CONFIG_PATH = ASSET_DIR / "config.json"
 SCAN_CHECK_PATH = ASSET_DIR / "last_scan_check.png"
 
 DEFAULT_CONFIG = {
-    "threshold": 0.65,
+    "threshold": 0.68,
     "cooldown": 0.35,
     "scan_interval": 0.025,
     "once_per_appear": True,
@@ -160,6 +162,62 @@ class WinInput:
         return f"{hwnd}({cls.value}:{tit.value[:28]})"
 
     @staticmethod
+    def hwnd_pid(hwnd: int) -> int:
+        if not hwnd:
+            return 0
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+
+    @classmethod
+    def is_safe_to_press_e(cls, hub_hwnd: int = 0) -> tuple[bool, bool]:
+        """
+        Kiểm tra có an toàn để bấm phím E hay không (tránh gõ chữ 'e' vào Discord/Chrome khi Alt+Tab).
+        Trả về (can_press, paused_outside_game).
+        """
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg or (hub_hwnd and fg == hub_hwnd):
+            return False, True
+
+        game_hwnd = cls.find_game_hwnd()
+        if not game_hwnd:
+            found_hwnd, _ = find_fivem_window()
+            game_hwnd = int(found_hwnd or 0)
+
+        if game_hwnd:
+            if fg == game_hwnd:
+                return True, False
+            g_pid = cls.hwnd_pid(game_hwnd)
+            if g_pid and cls.hwnd_pid(fg) == g_pid:
+                return True, False
+            return False, True
+
+        # Nếu chưa mở FiveM: vẫn chặn các cửa sổ chat / trình duyệt / terminal để không bao giờ gõ nhầm 'e'
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(fg, cls_buf, 128)
+        if cls_buf.value in {
+            "Chrome_WidgetWin_1",
+            "Chrome_WidgetWin_0",
+            "MozillaWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "ConsoleWindowClass",
+        }:
+            return False, True
+        return True, False
+
+    @staticmethod
+    def window_overlaps_monitor(hwnd: int, mon: dict) -> bool:
+        """Kiểm tra cửa sổ Hub có nằm đè lên màn hình đang chạy FiveM hay không."""
+        if not hwnd or not user32.IsWindowVisible(hwnd):
+            return False
+        rect = (ctypes.c_long * 4)()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        mx1, my1 = mon["left"], mon["top"]
+        mx2, my2 = mx1 + mon["width"], my1 + mon["height"]
+        return rect[0] < mx2 and rect[2] > mx1 and rect[1] < my2 and rect[3] > my1
+
+    @staticmethod
     def focus_window(hwnd: int):
         if not hwnd:
             return
@@ -217,42 +275,13 @@ def save_chat_cay_config(cfg: dict) -> None:
 
 
 def get_chat_cay_monitor_and_index(sct, cfg: dict) -> tuple[int, dict]:
-    """Trả về (mon_idx_1_based, mon_dict) đang được chọn hoặc chứa vùng quét/cửa sổ FiveM."""
-    mons = sct.monitors[1:]
-    if not mons:
-        return 1, sct.monitors[0]
-
-    # Nếu người dùng đã kéo chọn vùng quét cụ thể -> ưu tiên đúng màn hình chứa tâm vùng đó!
-    custom_reg = cfg.get("region")
-    if custom_reg and custom_reg.get("width", 0) >= 15 and custom_reg.get("height", 0) >= 15:
-        rcx = custom_reg["left"] + custom_reg["width"] // 2
-        rcy = custom_reg["top"] + custom_reg["height"] // 2
-        for i, m in enumerate(mons, start=1):
-            if m["left"] <= rcx < m["left"] + m["width"] and m["top"] <= rcy < m["top"] + m["height"]:
-                return i, m
-
-    idx = int(cfg.get("monitor_idx", 0) or 0)
-    if 1 <= idx <= len(mons):
-        return idx, mons[idx - 1]
-
-    # Tự động: ưu tiên màn hình đang chứa cửa sổ FiveM (grcWindow hoặc cửa sổ FiveM)
-    hwnd = WinInput.find_game_hwnd()
-    if not hwnd:
-        found_hwnd, _ = find_fivem_window()
-        hwnd = found_hwnd or 0
-    if hwnd:
-        rect = (ctypes.c_long * 4)()
-        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            cx = (rect[0] + rect[2]) // 2
-            cy = (rect[1] + rect[3]) // 2
-            for i, m in enumerate(mons, start=1):
-                if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
-                    return i, m
-
-    for i, m in enumerate(mons, start=1):
-        if m.get("is_primary") or (m["left"] == 0 and m["top"] == 0):
-            return i, m
-    return 1, mons[0]
+    """Dùng chung bộ bắt cửa sổ FiveM Auto-Scale: tự lấy đúng khung vẽ FiveM trên mọi màn hình & độ phân giải."""
+    vp = resolve_fivem_viewport(
+        sct,
+        monitor_idx=int(cfg.get("monitor_idx", 0) or 0),
+        custom_region=cfg.get("region"),
+    )
+    return vp["mon_idx"], vp
 
 
 def get_chat_cay_monitor(sct, cfg: dict) -> dict:
@@ -286,28 +315,77 @@ class ChatCayTurnWorker(BaseTurnWorker):
         self.drop_count = 0
 
         self.template_gray: Optional[np.ndarray] = None
+        self.template_core_gray: Optional[np.ndarray] = None
         self.full_template_gray: Optional[np.ndarray] = None
         self.bag_open_template_gray: Optional[np.ndarray] = None
         self.chopping_template_gray: Optional[np.ndarray] = None
         self.wood_templates: list[tuple[str, np.ndarray]] = []
         self.template_size = (0, 0)
+        self._scale_cache: dict[tuple[int, float], np.ndarray] = {}
         self.reload_templates()
+
+    @staticmethod
+    def _extract_e_core(gray: np.ndarray) -> np.ndarray:
+        """
+        Tự động cắt sát phần chữ & icon sáng bên trong hộp [E] CHẶT CÂY,
+        loại bỏ hoàn toàn viền nền đất/cỏ/tuyết và vạch hồng đếm giờ để điểm khớp luôn đạt 0.90+ mọi thời tiết.
+        """
+        h, w = gray.shape[:2]
+        if h < 34 or w < 85:
+            return gray
+        y_top = max(2, int(round(h * 0.18)))
+        y_bot = min(h - 2, int(round(h * 0.88)))
+        x_pad = 4
+        mid = gray[y_top:y_bot, x_pad : max(x_pad + 1, w - 6)]
+        if mid.size == 0:
+            return gray
+        bright_thr = max(95.0, float(np.percentile(mid, 88)))
+        ys, xs = np.where(mid >= bright_thr)
+        if len(ys) < 25:
+            return gray
+        cy1 = max(0, y_top + int(ys.min()) - 4)
+        cy2 = min(h, y_top + int(ys.max()) + 5)
+        cx1 = max(0, x_pad + int(xs.min()) - 4)
+        cx2 = min(w, x_pad + int(xs.max()) + 5)
+        if (cy2 - cy1) >= 16 and (cx2 - cx1) >= 50:
+            return gray[cy1:cy2, cx1:cx2].copy()
+        return gray
+
+    def _get_scaled_tpl(self, tpl: np.ndarray, screen_h: int) -> np.ndarray:
+        """Tự động co giãn mẫu theo chiều cao màn hình game (1080p gốc) có cache 0ms."""
+        ratio = round(max(0.5, min(2.2, screen_h / 1080.0)), 3)
+        if abs(ratio - 1.0) <= 0.03:
+            return tpl
+        key = (id(tpl), ratio)
+        cached = self._scale_cache.get(key)
+        if cached is not None:
+            return cached
+        th, tw = tpl.shape[:2]
+        nw, nh = max(10, int(round(tw * ratio))), max(10, int(round(th * ratio)))
+        interp = cv2.INTER_AREA if ratio < 1.0 else cv2.INTER_LINEAR
+        resized = cv2.resize(tpl, (nw, nh), interpolation=interp)
+        self._scale_cache[key] = resized
+        return resized
 
     def reload_templates(self) -> Optional[np.ndarray]:
         """Reload all templates from auto_chat_cay/ and return BGR of template.png for UI preview."""
+        self._scale_cache.clear()
         bgr_preview = None
         if TEMPLATE_PATH.exists():
             bgr = cv2.imread(str(TEMPLATE_PATH))
             if bgr is not None:
                 self.template_gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-                h, w = self.template_gray.shape
-                self.template_size = (w, h)
+                self.template_core_gray = self._extract_e_core(self.template_gray)
+                ch, cw = self.template_core_gray.shape
+                self.template_size = (cw, ch)
                 bgr_preview = bgr
             else:
                 self.template_gray = None
+                self.template_core_gray = None
                 self.template_size = (0, 0)
         else:
             self.template_gray = None
+            self.template_core_gray = None
             self.template_size = (0, 0)
 
         def _load_gray(path: Path) -> Optional[np.ndarray]:
@@ -328,7 +406,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
     def templates_summary(self) -> str:
         ok_full = "✓" if self.full_template_gray is not None else "✗"
         ok_chop = "✓" if self.chopping_template_gray is not None else "✗"
-        return f"Túi:{ok_full}  Chặt:{ok_chop}  Gỗ:{len(self.wood_templates)}/2"
+        return f"Túi:{ok_full} Chặt:{ok_chop} Gỗ:{len(self.wood_templates)}/2"
 
     def validate_before_start(self) -> Optional[str]:
         if self.template_gray is None:
@@ -381,16 +459,35 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 best_cy = sy0 + nh // 2
         return best, best_cx, best_cy
 
-    def _bag_open_score(self, sct, bag_region: dict, use_ms: bool) -> float:
+    def _match_e_prompt(
+        self, gray_e: np.ndarray, screen_h: int, fast_accept: float = 0.78
+    ) -> tuple[float, int, int, tuple[int, int]]:
+        """
+        So khớp chữ [E] CHẶT CÂY siêu tốc (~1.5ms) bằng lõi chữ đã tách viền + tự co giãn theo độ phân giải.
+        Trả về (score, cx, cy, (tw, th)).
+        """
+        tpl_base = self.template_core_gray if self.template_core_gray is not None else self.template_gray
+        if tpl_base is None:
+            return 0.0, 0, 0, (0, 0)
+        tpl = self._get_scaled_tpl(tpl_base, screen_h)
+        th, tw = tpl.shape[:2]
+        use_ms = bool(self.cfg.get("multi_scale", False))
+        score, cx, cy = self._match_pos(
+            gray_e, tpl, multi_scale=use_ms, max_bg_mean=185.0, fast_accept=fast_accept
+        )
+        return score, cx, cy, (tw, th)
+
+    def _bag_open_score(self, sct, bag_region: dict, screen_h: int, use_ms: bool) -> float:
         if self.bag_open_template_gray is None:
             return 0.0
         raw = np.array(sct.grab(bag_region))
         gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
-        score, _, _ = self._match_pos(gray, self.bag_open_template_gray, use_ms)
+        tpl = self._get_scaled_tpl(self.bag_open_template_gray, screen_h)
+        score, _, _ = self._match_pos(gray, tpl, use_ms)
         return score
 
-    def _is_bag_open(self, sct, bag_region: dict, use_ms: bool) -> bool:
-        return self._bag_open_score(sct, bag_region, use_ms) >= 0.58
+    def _is_bag_open(self, sct, bag_region: dict, screen_h: int, use_ms: bool) -> bool:
+        return self._bag_open_score(sct, bag_region, screen_h, use_ms) >= 0.58
 
     @staticmethod
     def _find_empty_ground_slot(
@@ -451,18 +548,23 @@ class ChatCayTurnWorker(BaseTurnWorker):
 
         my_hwnd = self.get_hub_hwnd() if self.get_hub_hwnd else 0
         prev_hwnd = user32.GetForegroundWindow()
-        # Nếu người chơi đang ở trong game (prev_hwnd != my_hwnd) thì giữ nguyên, không cướp focus sang cửa sổ khác
-        if prev_hwnd and prev_hwnd != my_hwnd:
+        game_hwnd = WinInput.find_game_hwnd()
+        if not game_hwnd:
+            found_hwnd, _ = find_fivem_window()
+            game_hwnd = int(found_hwnd or 0)
+
+        if game_hwnd:
+            WinInput.focus_window(game_hwnd)
+        elif prev_hwnd and prev_hwnd != my_hwnd:
             game_hwnd = prev_hwnd
-        else:
-            game_hwnd = WinInput.find_game_hwnd()
-            if game_hwnd:
-                WinInput.focus_window(game_hwnd)
 
         self._emit_status("Chuyển vào game & kéo gỗ...", "#e67e22")
-        if self.on_hide_ui:
+        # Chỉ tạm ẩn bảng Hub nếu Hub đang nằm đè trên cùng màn hình với FiveM (không nháy nếu để ở màn phụ!)
+        did_hide_hub = False
+        if self.on_hide_ui and WinInput.window_overlaps_monitor(my_hwnd, full_screen):
             self.on_hide_ui()
-        time.sleep(0.25)
+            did_hide_hub = True
+        time.sleep(0.22)
 
         try:
             w, h = full_screen["width"], full_screen["height"]
@@ -472,11 +574,11 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 "width": int(w * 0.32),
                 "height": int(h * 0.72),
             }
-            use_ms = multi_scale or (w != 1920)
+            use_ms = bool(multi_scale)
             wood_thresh = 0.62
 
             # 1) Kiểm tra TÚI QUẦN đã mở chưa; nếu chưa thì bấm Tab (tối đa 2 lần)
-            last_bscore = self._bag_open_score(sct, bag_region, use_ms)
+            last_bscore = self._bag_open_score(sct, bag_region, h, use_ms)
             bag_is_open = last_bscore >= 0.58
             for tab_try in range(2):
                 if bag_is_open or cancel_ev.is_set():
@@ -485,7 +587,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 WinInput.press_key("tab")
                 deadline = time.perf_counter() + 1.5
                 while time.perf_counter() < deadline and not cancel_ev.is_set():
-                    last_bscore = self._bag_open_score(sct, bag_region, use_ms)
+                    last_bscore = self._bag_open_score(sct, bag_region, h, use_ms)
                     if last_bscore >= 0.58:
                         bag_is_open = True
                         break
@@ -511,7 +613,8 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
 
                 best_match = None
-                for w_name, w_tpl in self.wood_templates:
+                for w_name, w_tpl_raw in self.wood_templates:
+                    w_tpl = self._get_scaled_tpl(w_tpl_raw, h)
                     score, cx, cy = self._match_pos(gray, w_tpl, use_ms)
                     if score >= wood_thresh:
                         best_match = (w_name, score, bag_region["left"] + cx, bag_region["top"] + cy, w_tpl)
@@ -549,14 +652,14 @@ class ChatCayTurnWorker(BaseTurnWorker):
                     break
 
             # 3) Đóng túi đồ bằng ESC (chỉ khi túi chắc chắn đang mở)
-            if self._is_bag_open(sct, bag_region, use_ms):
+            if self._is_bag_open(sct, bag_region, h, use_ms):
                 WinInput.press_key("esc")
                 cancel_ev.wait(0.35)
             self.on_log(f"[OK] Đã vứt {dropped_stacks} ô gỗ và đóng túi.")
         finally:
             self.dropping = False
             self.drop_lock.release()
-            if self.on_show_ui:
+            if did_hide_hub and self.on_show_ui:
                 self.on_show_ui()
             if game_hwnd:
                 time.sleep(0.12)
@@ -578,17 +681,17 @@ class ChatCayTurnWorker(BaseTurnWorker):
 
         threading.Thread(target=_run_test, daemon=True).start()
 
-    def get_roi_e(self, full_screen: dict) -> dict:
-        """Lấy đúng vùng quét [E] người dùng đã chọn, hoặc vùng mặc định bên phải màn hình game."""
-        custom_reg = self.cfg.get("region")
-        if custom_reg and custom_reg.get("width", 0) >= 15 and custom_reg.get("height", 0) >= 15:
-            return dict(custom_reg)
+    def get_roi_e(self, full_screen: dict, sct=None) -> dict:
+        """Lấy đúng vùng quét [E] người dùng đã chọn, hoặc tự động co giãn bên phải cửa sổ FiveM."""
+        valid_custom = validate_custom_region(self.cfg.get("region"), sct)
+        if valid_custom is not None:
+            return valid_custom
         w, h = full_screen["width"], full_screen["height"]
         return {
             "left": full_screen["left"] + int(w * 0.76),
             "top": full_screen["top"] + int(h * 0.36),
-            "width": int(w * 0.24),
-            "height": int(h * 0.30),
+            "width": max(40, int(w * 0.24)),
+            "height": max(40, int(h * 0.30)),
         }
 
     def capture_scan_preview(self, sct=None) -> Optional[np.ndarray]:
@@ -598,21 +701,19 @@ class ChatCayTurnWorker(BaseTurnWorker):
             sct = create_mss()
         try:
             mon_idx, full_screen = get_chat_cay_monitor_and_index(sct, self.cfg)
-            roi_e = self.get_roi_e(full_screen)
+            roi_e = self.get_roi_e(full_screen, sct)
 
             full_bgr = np.array(sct.grab(full_screen))[:, :, :3].copy()
             roi_bgr = np.array(sct.grab(roi_e))[:, :, :3].copy()
 
-            # Tính thử điểm khớp E ngay trên tấm ảnh vừa chụp
+            # Tính thử điểm khớp E ngay trên tấm ảnh vừa chụp (bằng bộ lọc lõi chữ E chống chói)
             score_e = 0.0
             cx = cy = 0
+            tw = th = 0
             if self.template_gray is not None:
                 gray_e = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-                score_e, cx, cy = self._match_pos(
-                    gray_e, self.template_gray, bool(self.cfg.get("multi_scale", False)), max_bg_mean=120.0
-                )
-                if score_e >= 0.45:
-                    th, tw = self.template_gray.shape
+                score_e, cx, cy, (tw, th) = self._match_e_prompt(gray_e, full_screen["height"], fast_accept=0.95)
+                if score_e >= 0.45 and tw > 0 and th > 0:
                     tx1, ty1 = max(0, cx - tw // 2), max(0, cy - th // 2)
                     tx2, ty2 = min(roi_bgr.shape[1] - 1, tx1 + tw), min(roi_bgr.shape[0] - 1, ty1 + th)
                     cv2.rectangle(roi_bgr, (tx1, ty1), (tx2, ty2), (0, 230, 255), 2)
@@ -624,8 +725,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
             rx2 = max(rx1 + 4, min(fw - 2, rx1 + roi_e["width"]))
             ry2 = max(ry1 + 4, min(fh - 2, ry1 + roi_e["height"]))
             cv2.rectangle(full_bgr, (rx1, ry1), (rx2, ry2), (0, 255, 110), 4)
-            if score_e >= 0.45 and self.template_gray is not None:
-                th, tw = self.template_gray.shape
+            if score_e >= 0.45 and tw > 0 and th > 0:
                 fx1 = max(0, rx1 + cx - tw // 2)
                 fy1 = max(0, ry1 + cy - th // 2)
                 cv2.rectangle(full_bgr, (fx1, fy1), (fx1 + tw, fy1 + th), (0, 230, 255), 3)
@@ -642,11 +742,10 @@ class ChatCayTurnWorker(BaseTurnWorker):
             ASSET_DIR.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(SCAN_CHECK_PATH), full_bgr)
 
-            pill_info = f"Màn {mon_idx} • {roi_e['width']}x{roi_e['height']} • Khớp:{score_e:.2f}"
+            pill_info = f"Màn {mon_idx} • Khớp:{score_e:.2f}"
             self.on_log(
-                f"[Chặt Cây] Ảnh kiểm tra vùng quét: Màn {mon_idx} ({full_screen['width']}x{full_screen['height']}, "
-                f"x={full_screen['left']}) | Vùng E=({roi_e['left']},{roi_e['top']} {roi_e['width']}x{roi_e['height']}) "
-                f"| Khớp={score_e:.2f} (Bấm 'Xem ảnh lớn' để kiểm tra)"
+                f"[Chặt Cây] Ảnh kiểm tra: Màn {mon_idx} ({full_screen['width']}x{full_screen['height']}) | "
+                f"Vùng E=({roi_e['width']}x{roi_e['height']} tại {roi_e['left']},{roi_e['top']}) | Khớp={score_e:.2f}"
             )
             if self.on_scan_preview:
                 self.on_scan_preview(roi_bgr, pill_info)
@@ -693,20 +792,20 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 multi_scale = self.cfg["multi_scale"]
                 auto_drop = self.cfg.get("auto_drop_full", True)
 
-                roi_e = self.get_roi_e(full_screen)
+                roi_e = self.get_roi_e(full_screen, sct)
 
-                # BƯỚC 1 (ƯU TIÊN SỐ 1 - ~3ms): Quét [E] CHẶT CÂY & BẤM NGAY LẬP TỨC!
+                # BƯỚC 1 (ƯU TIÊN SỐ 1 - ~1.5ms): Quét lõi chữ [E] CHẶT CÂY & BẤM NGAY LẬP TỨC!
                 score_e = 0.0
                 try:
                     gray_e = cv2.cvtColor(np.array(sct.grab(roi_e)), cv2.COLOR_BGRA2GRAY)
-                    score_e, _, _ = self._match_pos(
-                        gray_e, self.template_gray, multi_scale, max_bg_mean=120.0, fast_accept=threshold
-                    )
+                    score_e, _, _, _ = self._match_e_prompt(gray_e, h, fast_accept=max(0.76, threshold))
                 except Exception:
                     pass
 
                 now = time.perf_counter()
                 pressed_now = False
+                paused_outside = False
+                my_hwnd = self.get_hub_hwnd() if self.get_hub_hwnd else 0
 
                 # Nếu vừa chặt xong cây cũ (>= 0.8s sau lần bấm E trước) mà chữ [E] CHẶT CÂY đã hiện lại -> mở khóa bấm luôn!
                 if was_chopping and score_e >= threshold and (now - last_e_time >= 0.85):
@@ -719,8 +818,9 @@ class ChatCayTurnWorker(BaseTurnWorker):
                         }
                         if self.chopping_template_gray is not None:
                             g_cq = cv2.cvtColor(np.array(sct.grab(roi_chop_quick)), cv2.COLOR_BGRA2GRAY)
+                            chop_tpl_q = self._get_scaled_tpl(self.chopping_template_gray, h)
                             sc_q, _, _ = self._match_pos(
-                                g_cq, self.chopping_template_gray, multi_scale, max_bg_mean=140.0
+                                g_cq, chop_tpl_q, multi_scale, max_bg_mean=195.0
                             )
                             if sc_q < 0.65:
                                 was_chopping = False
@@ -731,20 +831,25 @@ class ChatCayTurnWorker(BaseTurnWorker):
                         pass
 
                 if not was_chopping and score_e >= threshold:
-                    should_e = (
-                        (not was_e_visible and (now - last_e_time >= cooldown))
-                        if once_mode
-                        else (now - last_e_time >= cooldown)
-                    )
-                    was_e_visible = True
-                    if should_e:
-                        # BẤM E TỨC THÌ NGAY FRAME ĐẦU TIÊN THẤY CHỮ E!
-                        WinInput.press_key("e")
-                        last_e_time = time.perf_counter()
-                        self.press_count += 1
-                        pressed_now = True
+                    can_press, paused_outside = WinInput.is_safe_to_press_e(my_hwnd)
+                    if not can_press:
+                        # Đang Alt+Tab gõ phím ở ngoài FiveM -> không bấm 'e' nhầm vào khung chat, giữ mở khóa chờ quay lại!
+                        was_e_visible = False
+                    else:
+                        should_e = (
+                            (not was_e_visible and (now - last_e_time >= cooldown))
+                            if once_mode
+                            else (now - last_e_time >= cooldown)
+                        )
+                        was_e_visible = True
+                        if should_e:
+                            # BẤM E TỨC THÌ NGAY FRAME ĐẦU TIÊN THẤY CHỮ E!
+                            WinInput.press_key("e")
+                            last_e_time = time.perf_counter()
+                            self.press_count += 1
+                            pressed_now = True
                 elif score_e < (threshold - 0.06):
-                    # Vừa mất chữ E là mở khóa ngay ở frame kế tiếp (không chờ 3 frame trễ như cũ)
+                    # Vừa mất chữ E là mở khóa ngay ở frame kế tiếp
                     was_e_visible = False
 
                 # BƯỚC 2 (CHẠY THƯA ~6 FPS ĐỂ KHÔNG BAO GIỜ LÀM CHẬM VÒNG QUÉT E): Quét ĐANG CHẶT & TÚI ĐỒ ĐÃ ĐẦY
@@ -760,12 +865,14 @@ class ChatCayTurnWorker(BaseTurnWorker):
                     try:
                         gray_bot = cv2.cvtColor(np.array(sct.grab(roi_bottom)), cv2.COLOR_BGRA2GRAY)
                         if self.chopping_template_gray is not None:
+                            chop_tpl = self._get_scaled_tpl(self.chopping_template_gray, h)
                             score_chop, _, _ = self._match_pos(
-                                gray_bot, self.chopping_template_gray, multi_scale, max_bg_mean=140.0
+                                gray_bot, chop_tpl, multi_scale, max_bg_mean=195.0
                             )
                         if auto_drop and self.full_template_gray is not None and self.wood_templates:
+                            full_tpl = self._get_scaled_tpl(self.full_template_gray, h)
                             score_full, _, _ = self._match_pos(
-                                gray_bot, self.full_template_gray, multi_scale, max_bg_mean=115.0
+                                gray_bot, full_tpl, multi_scale, max_bg_mean=135.0
                             )
                     except Exception:
                         pass
@@ -801,6 +908,8 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 if not self.dropping:
                     if pressed_now:
                         self._emit_status(f"Đã ấn E chặt cây ngay (#{self.press_count})!", "#f1c40f", score_e, score_full)
+                    elif paused_outside:
+                        self._emit_status("Tạm nhường phím (Đang ở ngoài FiveM)...", "#fbbf24", score_e, score_full)
                     else:
                         status_text = "Đang chặt cây..." if was_chopping else "Đang quét siêu tốc [E]..."
                         status_color = "#3498db" if was_chopping else "#2ecc71"

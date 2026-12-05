@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import os
 import random
 import threading
@@ -17,10 +18,9 @@ import pydirectinput
 from .win32_utils import (
     BaseTurnWorker,
     create_mss,
-    find_fivem_window,
     force_activate_window,
-    get_game_rect,
     grab_bgr,
+    resolve_fivem_viewport,
     user32,
 )
 
@@ -71,14 +71,14 @@ ARROW_TEMPLATES = {
 ARROW_SYMBOLS = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
 OPPOSITE_DIR = {"up": "down", "down": "up", "left": "right", "right": "left"}
 
-SCALES = [0.48, 0.53, 0.60, 0.67, 0.75, 0.85, 0.93, 1.00, 1.08, 1.17, 1.25, 1.33, 1.50]
+SCALES = [0.48, 0.53, 0.60, 0.67, 0.75, 0.85, 0.93, 1.00, 1.08, 1.17, 1.25, 1.33, 1.50, 1.67, 1.85, 2.00]
 _SCALED_SPACE_TMPLS = [
     (
         sc,
         cv2.resize(
             SPACE_TMPL,
             (max(12, int(round(SPACE_TMPL.shape[1] * sc))), max(5, int(round(SPACE_TMPL.shape[0] * sc)))),
-            interpolation=cv2.INTER_AREA,
+            interpolation=cv2.INTER_AREA if sc <= 1.0 else cv2.INTER_LINEAR,
         ),
     )
     for sc in SCALES
@@ -127,28 +127,92 @@ class BalancedRateDecider:
         return decision
 
 
+# ── Hardware SendInput (simultaneous Virtual-Key + ScanCode + ExtendedKey for Arrow/Space) ──
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+
+
+# (wVk, wScan, is_extended)
+_DANCE_KEY_MAP = {
+    "up": (0x26, 0x48, True),
+    "down": (0x28, 0x50, True),
+    "left": (0x25, 0x4B, True),
+    "right": (0x27, 0x4D, True),
+    "space": (0x20, 0x39, False),
+}
+
+
+def _send_dance_key(key_name: str, is_up: bool = False) -> None:
+    info = _DANCE_KEY_MAP.get(key_name)
+    if info is None:
+        if is_up:
+            pydirectinput.keyUp(key_name, _pause=False)
+        else:
+            pydirectinput.keyDown(key_name, _pause=False)
+        return
+    vk, scan, ext = info
+    flags = (0x0001 if ext else 0) | (0x0002 if is_up else 0)
+    inp = _INPUT(type=1)
+    inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
 def release_all_dance_keys() -> None:
     for k in ("up", "down", "left", "right", "space"):
         try:
-            pydirectinput.keyUp(k, _pause=False)
+            _send_dance_key(k, is_up=True)
         except Exception:
             pass
 
 
 def tap_key(key_name: str, hold: float = ARROW_HOLD_SEC, hwnd: Optional[int] = None) -> None:
-    if hwnd:
-        force_activate_window(hwnd, wait_sec=0.02)
-    pydirectinput.keyDown(key_name, _pause=False)
+    if hwnd and user32.GetForegroundWindow() != hwnd:
+        force_activate_window(hwnd, wait_sec=0.015)
+    _send_dance_key(key_name, is_up=False)
     time.sleep(hold)
-    pydirectinput.keyUp(key_name, _pause=False)
+    _send_dance_key(key_name, is_up=True)
 
 
-def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int):
+def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int, expected_scale: float = 1.0):
     rh, rw = gray_roi.shape[:2]
     best_score = -1.0
     best_info = None
 
-    for sc, tmpl in _SCALED_SPACE_TMPLS:
+    # Chỉ dò các tỷ lệ hợp lý quanh độ phân giải thực của FiveM (loại bỏ hoàn toàn bắt nhầm icon nhỏ 0.48x ở minimap/menu!)
+    min_sc = max(0.46, expected_scale * 0.72)
+    max_sc = min(2.10, expected_scale * 1.35)
+    candidates = [item for item in _SCALED_SPACE_TMPLS if min_sc <= item[0] <= max_sc] or _SCALED_SPACE_TMPLS
+    ordered = sorted(candidates, key=lambda item: abs(item[0] - expected_scale))
+
+    for sc, tmpl in ordered:
         th, tw = tmpl.shape[:2]
         if rh < th + 12 or rw < tw + 12:
             continue
@@ -157,8 +221,10 @@ def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int):
         if max_val > best_score:
             best_score = float(max_val)
             best_info = (sc, max_loc[0], max_loc[1], tw, th)
+            if best_score >= 0.84:
+                break
 
-    if best_info is None or best_score < 0.66:
+    if best_info is None or best_score < 0.72:
         return None
 
     sc, lx, ly, tw, th = best_info
@@ -186,29 +252,35 @@ def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int):
     }
 
 
-def refresh_target_x(sct, widget: dict, scan_left: int, scan_right: int) -> None:
+def refresh_target_x(sct, widget: dict, scan_left: int, scan_right: int) -> bool:
+    """
+    Cập nhật lại tọa độ X/Y chính xác của chữ SPACE (kể cả khi thanh Audition vừa trượt hiệu ứng lên)
+    và trả về True nếu thanh Audition thực sự đang hiển thị, False nếu đã biến mất / bắt nhầm.
+    """
     sc = widget["scale"]
     tmpl = cv2.resize(
         SPACE_TMPL,
         (max(12, int(round(SPACE_TMPL.shape[1] * sc))), max(5, int(round(SPACE_TMPL.shape[0] * sc)))),
-        interpolation=cv2.INTER_AREA,
+        interpolation=cv2.INTER_AREA if sc <= 1.0 else cv2.INTER_LINEAR,
     )
     th, tw = tmpl.shape[:2]
-    top = widget["space_y"] - max(8, int(16 * sc))
-    height = max(th + 8, int(34 * sc))
-    reg = {"left": scan_left, "top": top, "width": max(tw + 10, scan_right - scan_left), "height": height}
+    top = max(0, widget["space_y"] - max(20, int(42 * sc)))
+    height = max(th + 24, int(84 * sc))
+    reg = {"left": scan_left, "top": top, "width": max(tw + 16, scan_right - scan_left), "height": height}
     bgr = grab_bgr(sct, reg)
     if bgr is None:
-        return
+        return False
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     if gray.shape[0] < th or gray.shape[1] < tw:
-        return
+        return False
     res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
     _, max_val, _, max_loc = cv2.minMaxLoc(res)
-    if max_val >= 0.66:
+    if max_val >= 0.70:
         widget["target_x"] = scan_left + int(round(max_loc[0] + 25.0 * sc))
         widget["track_y"] = top + int(round(max_loc[1] - 13.5 * sc))
         widget["space_y"] = top + int(round(max_loc[1] + 9.0 * sc))
+        return True
+    return False
 
 
 def classify_single_arrow(binary_crop: np.ndarray):
@@ -400,7 +472,7 @@ class AuditionTurnWorker(BaseTurnWorker):
         self.debug_request.set()
 
     def _press_arrow_list(self, arrows: list[str], hwnd: Optional[int] = None) -> bool:
-        if hwnd:
+        if hwnd and user32.GetForegroundWindow() != hwnd:
             force_activate_window(hwnd, wait_sec=0.02)
         hold = 0.022 if len(arrows) >= 9 else ARROW_HOLD_SEC
         gap = 0.020 if len(arrows) >= 9 else ARROW_GAP_SEC
@@ -417,45 +489,48 @@ class AuditionTurnWorker(BaseTurnWorker):
         release_all_dance_keys()
 
     def _run(self) -> None:
-        hwnd, title = find_fivem_window()
-        decider_12 = BalancedRateDecider(win_rate=HIGH_KEY_WIN_RATE, deck_size=4)
-
-        if hwnd:
-            self.on_log(f"[Audition] Đã kết nối FiveM: {title}")
-            force_activate_window(hwnd, wait_sec=0.02)
-        else:
-            self.on_log("[Audition] Chưa thấy cửa sổ FiveM -> tự quét màn hình.")
-
-        self.on_status("Đang dò khung Audition...", "#2ecc71", f"Route: {self.route_count} | Space sớm: {self.space_lead_px:+.1f}px")
-
-        widget = None
-        ui_center_x = None
-        is_first_route_of_session = True
-        first_route_ball_start_x = None
-        first_route_moving_since = None
-
-        waiting_next_route = False
-        arrows_done_this_route = False
-        should_fail_this_route = False
-        fail_space_offset_px = 0.0
-        pending_seq = None
-        route_ready_after = 0.0
-        space_pressed_at = 0.0
-        ball_missing_since = None
-        widget_lost_since = None
-        last_idle_scan = 0.0
-        last_full_fallback = 0.0
-
-        prev_ball_x = None
-        prev_ball_t = 0.0
-        ball_vel = 0.0
-
         with create_mss() as sct:
-            while not self.stop_event.is_set():
-                if not hwnd or not user32.IsWindow(hwnd):
-                    hwnd, _ = find_fivem_window()
+            vp0 = resolve_fivem_viewport(sct)
+            hwnd = vp0["hwnd"]
+            decider_12 = BalancedRateDecider(win_rate=HIGH_KEY_WIN_RATE, deck_size=4)
 
-                gx, gy, gw, gh = get_game_rect(hwnd)
+            if hwnd:
+                self.on_log(
+                    f"[Audition] Đã kết nối FiveM ({vp0['title']}) | Màn {vp0['mon_idx']} {vp0['width']}x{vp0['height']}"
+                )
+                force_activate_window(hwnd, wait_sec=0.02)
+            else:
+                self.on_log(f"[Audition] Chưa thấy FiveM -> tự quét Màn {vp0['mon_idx']} ({vp0['width']}x{vp0['height']}).")
+
+            self.on_status("Đang dò khung Audition...", "#2ecc71", f"Route: {self.route_count} | Space sớm: {self.space_lead_px:+.1f}px")
+
+            widget = None
+            widget_locked_at = 0.0
+            last_widget_verify = 0.0
+            verify_fail_streak = 0
+            ui_center_x = None
+            is_first_route_of_session = True
+            first_route_ball_start_x = None
+            first_route_moving_since = None
+
+            waiting_next_route = False
+            arrows_done_this_route = False
+            should_fail_this_route = False
+            fail_space_offset_px = 0.0
+            pending_seq = None
+            route_ready_after = 0.0
+            space_pressed_at = 0.0
+            last_idle_scan = 0.0
+
+            prev_ball_x = None
+            prev_ball_t = 0.0
+            ball_vel = 0.0
+
+            while not self.stop_event.is_set():
+                vp = resolve_fivem_viewport(sct)
+                hwnd = vp["hwnd"]
+                gx, gy, gw, gh = vp["left"], vp["top"], vp["width"], vp["height"]
+                exp_sc = vp["ui_scale"]
 
                 if self.debug_request.is_set():
                     self.debug_request.clear()
@@ -468,33 +543,42 @@ class AuditionTurnWorker(BaseTurnWorker):
 
                 now = time.time()
 
-                # PHA 1: Dò tìm khung Audition (10 FPS khi chờ vào bài để cực nhẹ CPU)
+                # PHA 1: Dò tìm khung Audition ở vùng giữa-dưới màn hình (không quét nhầm minimap/chat ở góc!)
                 if widget is None:
-                    if now - last_idle_scan < 0.10:
+                    if now - last_idle_scan < 0.08:
                         time.sleep(0.015)
                         continue
                     last_idle_scan = now
 
                     sub_reg = {
-                        "left": gx + int(gw * 0.12),
-                        "top": gy + int(gh * 0.45),
-                        "width": int(gw * 0.76),
-                        "height": int(gh * 0.53),
+                        "left": gx + int(gw * 0.22),
+                        "top": gy + int(gh * 0.48),
+                        "width": int(gw * 0.56),
+                        "height": int(gh * 0.50),
                     }
                     bgr = grab_bgr(sct, sub_reg)
                     if bgr is not None:
                         widget = locate_audition_widget(
-                            cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sub_reg["left"], sub_reg["top"]
+                            cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sub_reg["left"], sub_reg["top"], exp_sc
                         )
 
-                    if widget is None and (now - last_full_fallback >= 0.6):
-                        last_full_fallback = now
-                        full_bgr = grab_bgr(sct, {"left": gx, "top": gy, "width": gw, "height": gh})
-                        if full_bgr is not None:
-                            widget = locate_audition_widget(cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY), gx, gy)
-
                     if widget is not None:
+                        # Đợi ngắn 120ms cho hiệu ứng trượt mở bảng Audition đứng yên hẳn rồi canh lại tâm X/Y chuẩn xác!
+                        time.sleep(0.12)
                         sc = widget["scale"]
+                        s_left = max(gx, widget["target_x"] - int(180 * sc))
+                        s_right = min(gx + gw, widget["target_x"] + int(140 * sc))
+                        if not refresh_target_x(sct, widget, s_left, s_right):
+                            # Nếu chỉ là khung hình lướt qua tạm thời -> hủy khóa để dò tiếp, không bị kẹt!
+                            widget = None
+                            continue
+
+                        if hwnd and user32.GetForegroundWindow() != hwnd:
+                            force_activate_window(hwnd, wait_sec=0.02)
+
+                        widget_locked_at = time.time()
+                        last_widget_verify = widget_locked_at
+                        verify_fail_streak = 0
                         ui_center_x = int(round(widget["target_x"] - 43.5 * sc))
                         is_first_route_of_session = True
                         first_route_ball_start_x = None
@@ -503,10 +587,9 @@ class AuditionTurnWorker(BaseTurnWorker):
                         arrows_done_this_route = False
                         should_fail_this_route = False
                         pending_seq = None
-                        route_ready_after = now + FIRST_PLAY_DELAY_SEC
+                        route_ready_after = widget_locked_at + FIRST_PLAY_DELAY_SEC
                         prev_ball_x = None
                         ball_vel = 0.0
-                        widget_lost_since = None
                         self.on_log(
                             f"[OK] Đã khóa khung Audition | Đích X={widget['target_x']}, "
                             f"Y={widget['track_y']} (tỉ lệ {sc:.2f}x)"
@@ -518,12 +601,33 @@ class AuditionTurnWorker(BaseTurnWorker):
                         )
                     continue
 
-                # PHA 2: Theo dõi thanh nhịp & xử lý mũi tên
+                # PHA 2: Theo dõi thanh nhịp & xử lý mũi tên (có Watchdog tự hồi phục chống kẹt 100%)
                 sc = widget["scale"]
                 center_ref = ui_center_x if ui_center_x is not None else int(round(widget["target_x"] - 43.5 * sc))
 
                 strip_left = max(gx, min(widget["target_x"] - int(235 * sc), center_ref - int(175 * sc)))
                 strip_right = min(gx + gw, max(widget["target_x"] + int(125 * sc), center_ref + int(175 * sc)))
+
+                # Watchdog định kỳ mỗi 0.55s: vừa tự nắn lại tọa độ Y nếu UI dịch chuyển, vừa phát hiện hết bài ngay lập tức!
+                if now - last_widget_verify >= 0.55:
+                    last_widget_verify = now
+                    if refresh_target_x(sct, widget, strip_left, strip_right):
+                        verify_fail_streak = 0
+                    else:
+                        verify_fail_streak += 1
+                        if verify_fail_streak >= 2:
+                            self.on_log("[*] Khung Audition đã đóng / hết bài -> Tự động chờ bài mới...")
+                            self.on_status(
+                                "Đang dò khung Audition...",
+                                "#2ecc71",
+                                f"Route: {self.route_count} | Space sớm: {self.space_lead_px:+.1f}px",
+                            )
+                            widget = None
+                            waiting_next_route = False
+                            arrows_done_this_route = False
+                            is_first_route_of_session = True
+                            continue
+
                 r_outer = max(4, int(round(11.0 * sc)))
                 strip_half_h = r_outer + 3
 
@@ -539,8 +643,6 @@ class AuditionTurnWorker(BaseTurnWorker):
                 ball_x = (strip_left + local_bx) if local_bx is not None else None
 
                 if ball_x is not None:
-                    ball_missing_since = None
-                    widget_lost_since = None
                     if prev_ball_x is not None and (now - prev_ball_t) > 0.0005:
                         dx = ball_x - prev_ball_x
                         dt = now - prev_ball_t
@@ -551,47 +653,14 @@ class AuditionTurnWorker(BaseTurnWorker):
                     prev_ball_t = now
                 else:
                     prev_ball_x = None
-                    if ball_missing_since is None:
-                        ball_missing_since = now
-                    if now - ball_missing_since > 1.2:
-                        refresh_target_x(sct, widget, strip_left, strip_right)
-                        check_reg = {
-                            "left": max(gx, widget["target_x"] - int(45 * sc)),
-                            "top": max(gy, widget["space_y"] - int(18 * sc)),
-                            "width": max(30, int(90 * sc)),
-                            "height": max(18, int(36 * sc)),
-                        }
-                        chk = grab_bgr(sct, check_reg)
-                        still_there = (
-                            chk is not None
-                            and locate_audition_widget(
-                                cv2.cvtColor(chk, cv2.COLOR_BGR2GRAY), check_reg["left"], check_reg["top"]
-                            )
-                            is not None
-                        )
-                        if not still_there:
-                            if widget_lost_since is None:
-                                widget_lost_since = now
-                            elif now - widget_lost_since > 0.8:
-                                self.on_log("[*] Hết bài nhảy -> Chờ bài mới...")
-                                self.on_status(
-                                    "Đang dò khung Audition...",
-                                    "#2ecc71",
-                                    f"Route: {self.route_count} | Space sớm: {self.space_lead_px:+.1f}px",
-                                )
-                                widget = None
-                                is_first_route_of_session = True
-                                continue
-                        time.sleep(0.015)
-                        continue
 
-                # Chuyển giao sang route mới
+                # Chuyển giao sang route mới (có cơ chế tự mở khóa nếu quá 2.8s mà đã sang bài/lượt mới)
                 if waiting_next_route:
                     if now - space_pressed_at < 0.18:
                         time.sleep(0.004)
                         continue
 
-                    if ball_x is not None and ball_x < widget["target_x"] - int(40 * sc):
+                    if (ball_x is not None and ball_x < widget["target_x"] - int(40 * sc)) or (now - space_pressed_at > 2.8):
                         refresh_target_x(sct, widget, strip_left, strip_right)
                         waiting_next_route = False
                         arrows_done_this_route = False
@@ -603,21 +672,24 @@ class AuditionTurnWorker(BaseTurnWorker):
                         time.sleep(0.004)
                         continue
 
-                # Kiểm tra lượt đầu tiên (đợi qua 3-2-1 + delay 0.22s)
+                # Kiểm tra lượt đầu tiên (đợi qua 3-2-1 + delay 0.22s; tự mở khóa sau 3.1s phòng khi bi ở mép trái tối màu)
                 if is_first_route_of_session and not arrows_done_this_route:
-                    if ball_x is None:
-                        time.sleep(0.008)
-                        continue
-                    if first_route_ball_start_x is None:
-                        first_route_ball_start_x = ball_x
-                    moved = (ball_x - first_route_ball_start_x) >= max(2, int(2.5 * sc))
-                    already_mid_bar = ball_x > (strip_left + int(65 * sc))
-                    if not (moved or already_mid_bar):
-                        time.sleep(0.005)
-                        continue
+                    countdown_elapsed = (now - widget_locked_at) >= 3.1
+                    if not countdown_elapsed:
+                        if ball_x is None:
+                            time.sleep(0.008)
+                            continue
+                        if first_route_ball_start_x is None:
+                            first_route_ball_start_x = ball_x
+                        moved = (ball_x - first_route_ball_start_x) >= max(2, int(2.5 * sc))
+                        already_mid_bar = ball_x > (strip_left + int(50 * sc))
+                        if not (moved or already_mid_bar):
+                            time.sleep(0.005)
+                            continue
                     if first_route_moving_since is None:
                         first_route_moving_since = now
-                        route_ready_after = max(route_ready_after, now + FIRST_PLAY_DELAY_SEC)
+                        if not countdown_elapsed:
+                            route_ready_after = max(route_ready_after, now + FIRST_PLAY_DELAY_SEC)
 
                 # Bước A: Đọc mũi tên & nhấn phím
                 if not arrows_done_this_route and now >= route_ready_after:

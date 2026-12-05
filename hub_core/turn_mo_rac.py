@@ -1,4 +1,4 @@
-"""Auto Nhấn Phím E (Mở Rác) turn worker (ported 1:1 from mo rac/auto_e.py)."""
+"""Auto Nhấn Phím E (Mở Rác) turn worker (100% original logic + unified FiveM window & hardware key tap)."""
 from __future__ import annotations
 
 import time
@@ -8,8 +8,9 @@ import pydirectinput
 
 from .win32_utils import (
     BaseTurnWorker,
-    find_fivem_window,
     force_activate_window,
+    hardware_key_tap,
+    resolve_fivem_viewport,
     user32,
 )
 
@@ -40,20 +41,22 @@ class MoRacTurnWorker(BaseTurnWorker):
     def _press_e_direct(self, target_hwnd: Optional[int]) -> None:
         if target_hwnd:
             force_activate_window(target_hwnd, wait_sec=0.03)
-        pydirectinput.keyDown("e", _pause=False)
-        time.sleep(self.key_hold_time)
-        pydirectinput.keyUp("e", _pause=False)
+        # Gửi đồng thời Virtual-Key + ScanCode cho phím E (VK=0x45, Scan=0x12) giữ đúng 0.15s
+        hardware_key_tap(0x45, 0x12, hold=self.key_hold_time)
 
     def _run(self) -> None:
-        target_hwnd, title = find_fivem_window()
+        vp0 = resolve_fivem_viewport()
+        target_hwnd = vp0["hwnd"]
         if target_hwnd:
-            self.on_log(f"[Mở Rác] Đã kết nối FiveM: {title}")
+            self.on_log(
+                f"[Mở Rác] Đã kết nối FiveM ({vp0['title']}) | Màn {vp0['mon_idx']} {vp0['width']}x{vp0['height']}"
+            )
         else:
-            self.on_log("[Mở Rác] Chưa thấy FiveM -> gửi phím vào cửa sổ đang mở.")
+            self.on_log("[Mở Rác] Chưa thấy FiveM -> gửi phím E vào cửa sổ đang mở.")
 
         while not self.stop_event.is_set():
             if not target_hwnd or not user32.IsWindow(target_hwnd):
-                target_hwnd, _ = find_fivem_window()
+                target_hwnd = resolve_fivem_viewport()["hwnd"]
 
             # 1. Bấm phím E
             self.press_count += 1

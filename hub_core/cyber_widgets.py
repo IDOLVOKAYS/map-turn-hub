@@ -14,6 +14,7 @@ from PySide6.QtCore import (
     QRectF,
     QSize,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
@@ -32,8 +33,22 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
     QPushButton,
+    QVBoxLayout,
     QWidget,
+)
+
+from .win32_utils import (
+    VK_END,
+    VK_F3,
+    make_window_clickthrough,
+    poll_hotkey_capture,
+    vk_to_name,
 )
 
 
@@ -147,6 +162,26 @@ def make_turn_icon(turn_id: str, color: str = "#ffffff", size: int = 22) -> QIco
         p.drawPolygon(crown)
         p.drawLine(QPointF(s * 0.50, s * 0.70), QPointF(s * 0.50, s * 0.89))
         p.drawLine(QPointF(s * 0.36, s * 0.89), QPointF(s * 0.64, s * 0.89))
+
+    elif turn_id == "ra_xe":
+        # Crisp sports car silhouette with dual wheels for Rã Xe Max
+        pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        body = QPainterPath()
+        body.moveTo(s * 0.12, s * 0.64)
+        body.lineTo(s * 0.12, s * 0.50)
+        body.lineTo(s * 0.28, s * 0.46)
+        body.lineTo(s * 0.40, s * 0.26)
+        body.lineTo(s * 0.66, s * 0.26)
+        body.lineTo(s * 0.78, s * 0.46)
+        body.lineTo(s * 0.89, s * 0.50)
+        body.lineTo(s * 0.89, s * 0.64)
+        body.closeSubpath()
+        p.drawPath(body)
+        p.setBrush(QColor("#0d1024"))
+        p.drawEllipse(QPointF(s * 0.29, s * 0.67), s * 0.12, s * 0.12)
+        p.drawEllipse(QPointF(s * 0.71, s * 0.67), s * 0.12, s * 0.12)
 
     p.end()
     return QIcon(pm)
@@ -616,7 +651,7 @@ class CyberNavButton(QPushButton):
     def set_ui_scale(self, scale: float) -> None:
         self._scale = scale
         self._icon_sz = max(14, int(round(19 * scale)))
-        self.setFixedHeight(max(30, int(round(42 * scale))))
+        self.setFixedHeight(max(27, int(round(39 * scale))))
         self._rebuild_icons()
         self.update()
 
@@ -902,3 +937,500 @@ class ScreenSnipper(QWidget):
             p.setPen(QColor("#00ff88"))
             p.drawText(sel.x(), max(78, sel.y() - 6), dim_txt)
         p.end()
+
+
+class MiniHudOverlay(QWidget):
+    """
+    Thanh trạng thái nổi siêu nhỏ góc màn hình game:
+    - Xuyên chuột 100% (không bao giờ che click trong game, không cướp focus).
+    - Tự ẩn khỏi ảnh chụp MSS (WDA_EXCLUDEFROMCAPTURE) nên không bao giờ ảnh hưởng nhận diện.
+    """
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._turn_name = "Chặt Cây [E]"
+        self._status_text = "Sẵn sàng"
+        self._hotkey_name = "F3"
+        self._running = False
+        self._status_color = "#94a3b8"
+        self._state_key = None
+        self._last_geom = QRect()
+        self._clickthrough_applied = False
+
+        self.setFixedHeight(28)
+        self._recalc_width()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        make_window_clickthrough(int(self.winId()), exclude_from_capture=True)
+        self._clickthrough_applied = True
+
+    def _recalc_width(self) -> None:
+        f_bold = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        f_norm = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        from PySide6.QtGui import QFontMetrics
+
+        fm_b = QFontMetrics(f_bold)
+        fm_n = QFontMetrics(f_norm)
+        act_txt = f"{self._hotkey_name}: {'Dừng' if self._running else 'Bật'}"
+        w = (
+            26
+            + fm_b.horizontalAdvance(self._turn_name + ": ")
+            + fm_n.horizontalAdvance(self._status_text)
+            + 22
+            + fm_b.horizontalAdvance(act_txt)
+            + 18
+        )
+        self.setFixedWidth(max(210, min(540, w)))
+
+    def update_hud(
+        self,
+        turn_name: str,
+        status_text: str,
+        hotkey_name: str,
+        running: bool,
+        status_color: str = "#4ade80",
+        vp: Optional[dict] = None,
+        pos_mode: str = "top_left",
+    ) -> None:
+        short_st = status_text.replace("Trạng thái: ", "").strip()
+        if len(short_st) > 34:
+            short_st = short_st[:32] + "…"
+
+        new_key = (turn_name, short_st, hotkey_name, running, status_color)
+        if new_key != self._state_key:
+            self._state_key = new_key
+            self._turn_name = turn_name
+            self._status_text = short_st
+            self._hotkey_name = hotkey_name
+            self._running = running
+            self._status_color = status_color
+            self._recalc_width()
+            self.update()
+
+        if vp is not None:
+            self._place_on_viewport(vp, pos_mode)
+
+        if not self.isVisible():
+            self.show()
+        if not self._clickthrough_applied:
+            make_window_clickthrough(int(self.winId()), exclude_from_capture=True)
+            self._clickthrough_applied = True
+
+    def _place_on_viewport(self, vp: dict, pos_mode: str) -> None:
+        cx_phys = vp["left"] + vp["width"] // 2
+        cy_phys = vp["top"] + vp["height"] // 2
+
+        target_scr = None
+        for scr in QGuiApplication.screens():
+            g = scr.geometry()
+            dpr = scr.devicePixelRatio()
+            pw = int(round(g.width() * dpr))
+            ph = int(round(g.height() * dpr))
+            if g.x() <= cx_phys < g.x() + pw and g.y() <= cy_phys < g.y() + ph:
+                target_scr = scr
+                break
+        if target_scr is None:
+            target_scr = QGuiApplication.primaryScreen()
+        if target_scr is None:
+            return
+
+        sg = target_scr.geometry()
+        dpr = float(target_scr.devicePixelRatio() or 1.0)
+        # Convert physical viewport origin & size inside this screen to Qt logical coords
+        rel_x = int(round((vp["left"] - sg.x()) / dpr))
+        rel_y = int(round((vp["top"] - sg.y()) / dpr))
+        log_w = int(round(vp["width"] / dpr))
+
+        vx = sg.x() + max(0, rel_x)
+        vy = sg.y() + max(0, rel_y)
+        vw = max(240, min(sg.width(), log_w))
+
+        pad_x, pad_y = 14, 10
+        if pos_mode == "top_center":
+            tx = vx + (vw - self.width()) // 2
+        elif pos_mode == "top_right":
+            tx = vx + vw - self.width() - pad_x
+        else:
+            tx = vx + pad_x
+        ty = vy + pad_y
+
+        new_rect = QRect(tx, ty, self.width(), self.height())
+        if new_rect != self._last_geom:
+            self._last_geom = new_rect
+            self.move(tx, ty)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+
+        # Nền tối bán trong suốt dịu mắt + viền neon theo trạng thái chạy/dừng
+        p.setBrush(QColor(10, 13, 26, 208))
+        border_col = QColor("#4ade80") if self._running else QColor(129, 140, 248, 150)
+        p.setPen(QPen(border_col, 1.2))
+        p.drawRoundedRect(rect, 9.0, 9.0)
+
+        cy = self.height() / 2.0
+        dot_x = 13.0
+        p.setPen(Qt.PenStyle.NoPen)
+        if self._running:
+            p.setBrush(QColor(74, 222, 128, 70))
+            p.drawEllipse(QPointF(dot_x, cy), 6.5, 6.5)
+            p.setBrush(QColor("#4ade80"))
+        else:
+            p.setBrush(QColor("#64748b"))
+        p.drawEllipse(QPointF(dot_x, cy), 4.0, 4.0)
+
+        x = 24.0
+        f_bold = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        p.setFont(f_bold)
+        fm_b = p.fontMetrics()
+        t_lbl = f"{self._turn_name}: "
+        tw1 = fm_b.horizontalAdvance(t_lbl)
+        p.setPen(QColor("#f8fafc"))
+        p.drawText(QRectF(x, 0, tw1 + 4, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, t_lbl)
+        x += tw1
+
+        f_norm = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        p.setFont(f_norm)
+        fm_n = p.fontMetrics()
+        tw2 = fm_n.horizontalAdvance(self._status_text)
+        st_col = QColor(self._status_color if self._running else "#cbd5e1")
+        p.setPen(st_col)
+        p.drawText(
+            QRectF(x, 0, tw2 + 4, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._status_text,
+        )
+        x += tw2 + 8
+
+        p.setPen(QPen(QColor(148, 163, 184, 90), 1.0))
+        p.drawLine(QPointF(x, 6), QPointF(x, self.height() - 6))
+        x += 8
+
+        p.setFont(f_bold)
+        act_txt = f"{self._hotkey_name}: {'Dừng' if self._running else 'Bật'}"
+        p.setPen(QColor("#fbbf24") if self._running else QColor("#38bdf8"))
+        p.drawText(
+            QRectF(x, 0, self.width() - x - 6, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            act_txt,
+        )
+        p.end()
+
+
+class CyberSettingsDialog(QDialog):
+    """
+    Hộp thoại Cài đặt Phím Nóng & Mini HUD:
+    - Cho phép bấm gán phím bất kỳ (F1..F12, ~, CapsLock, Mouse4, Mouse5, Numpad...) làm phím Bật/Tắt & Dừng khẩn cấp.
+    - Bật / Tắt và chọn góc hiển thị Mini HUD trong game.
+    """
+
+    def __init__(
+        self,
+        parent: QWidget,
+        toggle_vk: int,
+        stop_vk: int,
+        hud_enabled: bool,
+        hud_pos: str,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Cài đặt Phím Nóng & Mini HUD")
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setFixedSize(436, 336)
+
+        self.toggle_vk = int(toggle_vk)
+        self.stop_vk = int(stop_vk)
+        self._capturing_target: Optional[str] = None  # "toggle" | "stop" | None
+        self._capture_ready_at = 0.0
+
+        self.setStyleSheet(
+            """
+            QDialog {
+                background: #0d1024;
+                border: 1.5px solid #6366f1;
+                border-radius: 12px;
+                color: #eef2ff;
+                font-family: "Segoe UI";
+            }
+            QFrame#RowBox {
+                background: #141834;
+                border: 1px solid rgba(110, 124, 225, 0.28);
+                border-radius: 9px;
+            }
+            QLabel {
+                color: #dbe4ff;
+                font-size: 12px;
+                background: transparent;
+            }
+            QPushButton#KeyBindBtn {
+                background: #1a2044;
+                border: 1px solid #38bdf8;
+                border-radius: 7px;
+                color: #7dd3fc;
+                font-weight: 800;
+                font-size: 12px;
+                padding: 5px 12px;
+                min-width: 135px;
+            }
+            QPushButton#KeyBindBtn:hover {
+                background: #232b59;
+                border-color: #a78bfa;
+                color: #ffffff;
+            }
+            QPushButton#SaveBtn {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2563eb, stop:1 #7c3aed);
+                border: 1px solid #c4b5fd;
+                border-radius: 8px;
+                color: #ffffff;
+                font-weight: 800;
+                font-size: 12px;
+                padding: 6px 16px;
+            }
+            QPushButton#SaveBtn:hover {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #8b5cf6);
+            }
+            QPushButton#SubDlgBtn {
+                background: #181d3a;
+                border: 1px solid rgba(129, 140, 248, 0.4);
+                border-radius: 8px;
+                color: #cbd5e1;
+                font-weight: 600;
+                font-size: 12px;
+                padding: 6px 12px;
+            }
+            QPushButton#SubDlgBtn:hover {
+                background: #232952;
+                color: #ffffff;
+            }
+            QComboBox {
+                background: #1a2044;
+                border: 1px solid rgba(129, 140, 248, 0.45);
+                border-radius: 7px;
+                color: #eef2ff;
+                padding: 4px 8px;
+                font-size: 12px;
+            }
+            QComboBox QAbstractItemView {
+                background: #131730;
+                color: #eef2ff;
+                selection-background-color: #4f46e5;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # Header
+        hdr = QHBoxLayout()
+        title_lbl = QLabel("⚙  CÀI ĐẶT PHÍM NÓNG & MINI HUD")
+        title_lbl.setStyleSheet("color: #ffffff; font-size: 14px; font-weight: 900; letter-spacing: 0.4px;")
+        hdr.addWidget(title_lbl)
+        hdr.addStretch()
+        close_x = QPushButton("✕")
+        close_x.setObjectName("SubDlgBtn")
+        close_x.setStyleSheet("padding: 0px; font-weight: 800;")
+        close_x.setFixedSize(28, 26)
+        close_x.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_x.clicked.connect(self.reject)
+        hdr.addWidget(close_x)
+        root.addLayout(hdr)
+
+        sub = QLabel("Hỗ trợ mọi phím bàn phím (F1–F12, ~, CapsLock...) & nút hông chuột (Mouse4, Mouse5).")
+        sub.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
+        # Row 1: Toggle Hotkey
+        box1 = QFrame()
+        box1.setObjectName("RowBox")
+        r1 = QHBoxLayout(box1)
+        r1.setContentsMargins(12, 8, 12, 8)
+        lbl1 = QLabel("Phím Bật / Tắt Turn:")
+        lbl1.setStyleSheet("font-weight: 700; color: #f8fafc;")
+        r1.addWidget(lbl1)
+        r1.addStretch()
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setObjectName("KeyBindBtn")
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_btn.clicked.connect(lambda: self._start_capture("toggle"))
+        r1.addWidget(self.toggle_btn)
+        root.addWidget(box1)
+
+        # Row 2: Emergency Stop Hotkey
+        box2 = QFrame()
+        box2.setObjectName("RowBox")
+        r2 = QHBoxLayout(box2)
+        r2.setContentsMargins(12, 8, 12, 8)
+        lbl2 = QLabel("Phím Dừng Khẩn Cấp:")
+        lbl2.setStyleSheet("font-weight: 700; color: #f8fafc;")
+        r2.addWidget(lbl2)
+        r2.addStretch()
+        self.stop_btn = QPushButton()
+        self.stop_btn.setObjectName("KeyBindBtn")
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.clicked.connect(lambda: self._start_capture("stop"))
+        r2.addWidget(self.stop_btn)
+        root.addWidget(box2)
+
+        # Row 3: Mini HUD settings
+        box3 = QFrame()
+        box3.setObjectName("RowBox")
+        v3 = QVBoxLayout(box3)
+        v3.setContentsMargins(12, 8, 12, 9)
+        v3.setSpacing(6)
+
+        self.hud_cb = CyberCheckBox("Hiện thanh Mini HUD nổi góc màn hình game (xuyên chuột)")
+        self.hud_cb.setChecked(bool(hud_enabled))
+        v3.addWidget(self.hud_cb)
+
+        pos_row = QHBoxLayout()
+        pos_row.addWidget(QLabel("Vị trí Mini HUD:"))
+        pos_row.addStretch()
+        self.pos_combo = QComboBox()
+        self._pos_items = [
+            ("top_left", "Góc trên bên trái"),
+            ("top_center", "Chính giữa mép trên"),
+            ("top_right", "Góc trên bên phải"),
+        ]
+        for _k, label in self._pos_items:
+            self.pos_combo.addItem(label)
+        cur_p = next((i for i, (k, _l) in enumerate(self._pos_items) if k == hud_pos), 0)
+        self.pos_combo.setCurrentIndex(cur_p)
+        pos_row.addWidget(self.pos_combo)
+        v3.addLayout(pos_row)
+        root.addWidget(box3)
+
+        # Notice / feedback label
+        self.msg_lbl = QLabel("Mẹo: Bấm vào ô phím màu xanh rồi nhấn phím hoặc nút chuột muốn đổi.")
+        self.msg_lbl.setStyleSheet("color: #38bdf8; font-size: 11px;")
+        root.addWidget(self.msg_lbl)
+
+        root.addStretch()
+
+        # Footer buttons
+        ftr = QHBoxLayout()
+        rst_btn = QPushButton("Mặc định (F3 / END)")
+        rst_btn.setObjectName("SubDlgBtn")
+        rst_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_btn.clicked.connect(self._reset_defaults)
+        ftr.addWidget(rst_btn)
+        ftr.addStretch()
+
+        cancel_btn = QPushButton("Hủy")
+        cancel_btn.setObjectName("SubDlgBtn")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        ftr.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Lưu cài đặt")
+        save_btn.setObjectName("SaveBtn")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.clicked.connect(self.accept)
+        ftr.addWidget(save_btn)
+        root.addLayout(ftr)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_key)
+        self._refresh_btns()
+
+    def _refresh_btns(self) -> None:
+        if self._capturing_target == "toggle":
+            self.toggle_btn.setText("Nhấn phím bất kỳ... (ESC hủy)")
+            self.toggle_btn.setStyleSheet("background:#3b2f13; border:1px solid #fbbf24; color:#fde68a;")
+        else:
+            self.toggle_btn.setText(f"[ {vk_to_name(self.toggle_vk)} ]  —  Đổi phím")
+            self.toggle_btn.setStyleSheet("")
+
+        if self._capturing_target == "stop":
+            self.stop_btn.setText("Nhấn phím bất kỳ... (ESC hủy)")
+            self.stop_btn.setStyleSheet("background:#3b2f13; border:1px solid #fbbf24; color:#fde68a;")
+        else:
+            self.stop_btn.setText(f"[ {vk_to_name(self.stop_vk, 'END')} ]  —  Đổi phím")
+            self.stop_btn.setStyleSheet("")
+
+    def _start_capture(self, target: str) -> None:
+        import time as _time
+
+        self._capturing_target = target
+        self._capture_ready_at = _time.perf_counter() + 0.18
+        self.msg_lbl.setText("Đang lắng nghe... Hãy bấm phím bàn phím hoặc nút hông chuột (nhấn ESC để hủy).")
+        self.msg_lbl.setStyleSheet("color: #fbbf24; font-size: 11px; font-weight: 700;")
+        self._refresh_btns()
+        if not self._poll_timer.isActive():
+            self._poll_timer.start(25)
+
+    def _poll_key(self) -> None:
+        import time as _time
+
+        if self._capturing_target is None or _time.perf_counter() < self._capture_ready_at:
+            return
+
+        status, vk, kname = poll_hotkey_capture()
+        if status == "none":
+            return
+
+        if status == "cancel":
+            self._capturing_target = None
+            self._poll_timer.stop()
+            self.msg_lbl.setText("Đã hủy thao tác đổi phím.")
+            self.msg_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self._refresh_btns()
+            return
+
+        if status == "reserved":
+            self.msg_lbl.setText(f"Phím [{kname}] đang được tool dùng trong game! Hãy chọn phím khác (F2, ~, Mouse4...).")
+            self.msg_lbl.setStyleSheet("color: #fb7185; font-size: 11px; font-weight: 700;")
+            return
+
+        if status == "ok":
+            other_vk = self.stop_vk if self._capturing_target == "toggle" else self.toggle_vk
+            if vk == other_vk:
+                self.msg_lbl.setText(f"Phím [{kname}] đang trùng với phím kia! Hãy chọn phím khác.")
+                self.msg_lbl.setStyleSheet("color: #fb7185; font-size: 11px; font-weight: 700;")
+                return
+
+            if self._capturing_target == "toggle":
+                self.toggle_vk = vk
+            else:
+                self.stop_vk = vk
+            self._capturing_target = None
+            self._poll_timer.stop()
+            self.msg_lbl.setText(f"✓ Đã nhận phím [{kname}]! Bấm 'Lưu cài đặt' để áp dụng.")
+            self.msg_lbl.setStyleSheet("color: #4ade80; font-size: 11px; font-weight: 700;")
+            self._refresh_btns()
+
+    def _reset_defaults(self) -> None:
+        self._capturing_target = None
+        self._poll_timer.stop()
+        self.toggle_vk = VK_F3
+        self.stop_vk = VK_END
+        self.hud_cb.setChecked(True)
+        self.pos_combo.setCurrentIndex(0)
+        self.msg_lbl.setText("Đã khôi phục mặc định: Bật/Tắt = F3, Dừng khẩn cấp = END.")
+        self.msg_lbl.setStyleSheet("color: #38bdf8; font-size: 11px;")
+        self._refresh_btns()
+
+    def result_values(self) -> dict:
+        pos_key = self._pos_items[self.pos_combo.currentIndex()][0]
+        return {
+            "toggle_vk": self.toggle_vk,
+            "stop_vk": self.stop_vk,
+            "mini_hud_enabled": self.hud_cb.isChecked(),
+            "mini_hud_pos": pos_key,
+        }
+

@@ -31,6 +31,129 @@ VK_F10 = 0x79
 VK_OEM_4 = 0xDB  # '['
 VK_OEM_6 = 0xDD  # ']'
 VK_END = 0x23
+VK_ESCAPE = 0x1B
+
+# Các phím mà bản thân 6 turn tự bấm vào game -> chặn gán làm phím Bật/Tắt để không bị tự tắt vòng lặp
+RESERVED_BOT_VKS: dict[int, str] = {
+    0x45: "E",
+    0x57: "W",
+    0x41: "A",
+    0x53: "S",
+    0x44: "D",
+    0x51: "Q",
+    0x34: "4",
+    0x20: "SPACE",
+    0x09: "TAB",
+    0x26: "UP",
+    0x28: "DOWN",
+    0x25: "LEFT",
+    0x27: "RIGHT",
+}
+
+HOTKEY_VK_NAMES: dict[int, str] = {
+    0x04: "MouseGiữa",
+    0x05: "Mouse4",
+    0x06: "Mouse5",
+    0x13: "Pause",
+    0x14: "CapsLock",
+    0x21: "PageUp",
+    0x22: "PageDown",
+    0x23: "END",
+    0x24: "HOME",
+    0x2D: "INSERT",
+    0x2E: "DELETE",
+    0x60: "Num0",
+    0x61: "Num1",
+    0x62: "Num2",
+    0x63: "Num3",
+    0x64: "Num4",
+    0x65: "Num5",
+    0x66: "Num6",
+    0x67: "Num7",
+    0x68: "Num8",
+    0x69: "Num9",
+    0x6A: "Num*",
+    0x6B: "Num+",
+    0x6D: "Num-",
+    0x6E: "Num.",
+    0x6F: "Num/",
+    0x70: "F1",
+    0x71: "F2",
+    0x72: "F3",
+    0x73: "F4",
+    0x74: "F5",
+    0x75: "F6",
+    0x76: "F7",
+    0x77: "F8",
+    0x78: "F9",
+    0x79: "F10",
+    0x7A: "F11",
+    0x7B: "F12",
+    0xBA: ";",
+    0xBB: "=",
+    0xBC: ",",
+    0xBD: "-",
+    0xBE: ".",
+    0xBF: "/",
+    0xC0: "~",
+    0xDB: "[",
+    0xDC: "\\",
+    0xDD: "]",
+    0xDE: "'",
+}
+for _vk_num in range(0x30, 0x3A):
+    if _vk_num not in RESERVED_BOT_VKS:
+        HOTKEY_VK_NAMES[_vk_num] = chr(_vk_num)
+for _vk_chr in range(0x41, 0x5B):
+    if _vk_chr not in RESERVED_BOT_VKS:
+        HOTKEY_VK_NAMES[_vk_chr] = chr(_vk_chr)
+
+
+def vk_to_name(vk: int, fallback: str = "F3") -> str:
+    return HOTKEY_VK_NAMES.get(int(vk), fallback)
+
+
+def poll_hotkey_capture() -> tuple[str, int, str]:
+    """
+    Quét phím/nút chuột người dùng vừa bấm trong hộp thoại Đổi Phím Nóng.
+    Trả về:
+      - ("cancel", 0, "") nếu bấm ESC
+      - ("reserved", vk, key_name) nếu bấm trúng phím đang dùng bởi game/bot
+      - ("ok", vk, key_name) nếu hợp lệ
+      - ("none", 0, "") nếu chưa bấm gì
+    """
+    if user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+        return "cancel", 0, ""
+    for r_vk, r_name in RESERVED_BOT_VKS.items():
+        if user32.GetAsyncKeyState(r_vk) & 0x8000:
+            return "reserved", r_vk, r_name
+    for vk, name in HOTKEY_VK_NAMES.items():
+        if user32.GetAsyncKeyState(vk) & 0x8000:
+            return "ok", vk, name
+    return "none", 0, ""
+
+
+def make_window_clickthrough(hwnd: int, exclude_from_capture: bool = True) -> None:
+    """Biến cửa sổ Mini HUD thành lớp phủ trong suốt xuyên chuột 100%, không cướp focus và tàng hình với MSS."""
+    if not hwnd:
+        return
+    try:
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        cur_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            cur_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        )
+        if exclude_from_capture:
+            # WDA_EXCLUDEFROMCAPTURE = 0x00000011 (Windows 10 2004+ / Windows 11): MSS không chụp dính HUD!
+            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+    except Exception:
+        pass
 
 
 def is_admin() -> bool:
@@ -67,8 +190,34 @@ _NON_GAME_CLASSES = {
 }
 
 
+_LAST_ENUM_TIME = 0.0
+_LAST_ENUM_RESULT: tuple[Optional[int], str] = (None, "")
+
+
 def find_fivem_window() -> tuple[Optional[int], str]:
-    """Find FiveM / GTA game window handle and title reliably (never matching Discord/Chrome/Hub)."""
+    """Find FiveM / GTA game window handle and title reliably in <0.01ms (never matching Discord/Chrome/Hub)."""
+    global _LAST_ENUM_TIME, _LAST_ENUM_RESULT
+
+    # Fast-path (<0.01ms): FiveM / GTA V engine always uses class 'grcWindow'
+    grc = int(user32.FindWindowW("grcWindow", None) or 0)
+    if grc and user32.IsWindowVisible(grc) and not user32.IsIconic(grc):
+        r = wintypes.RECT()
+        if user32.GetWindowRect(grc, ctypes.byref(r)) and (r.right - r.left) > 300 and (r.bottom - r.top) > 200:
+            n = user32.GetWindowTextLengthW(grc)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            if n > 0:
+                user32.GetWindowTextW(grc, buf, n + 1)
+            return grc, (buf.value or "FiveM (grcWindow)")
+
+    # Throttled EnumWindows fallback (at most 2x/sec when game is closed so fast scan loops use 0% CPU)
+    now = time.perf_counter()
+    if (now - _LAST_ENUM_TIME) < 0.45:
+        cached_hwnd, cached_title = _LAST_ENUM_RESULT
+        if cached_hwnd and user32.IsWindow(cached_hwnd) and not user32.IsIconic(cached_hwnd):
+            return cached_hwnd, cached_title
+        if cached_hwnd is None:
+            return None, ""
+
     found = []
     cur_pid = kernel32.GetCurrentProcessId()
 
@@ -104,32 +253,282 @@ def find_fivem_window() -> tuple[Optional[int], str]:
             w = r.right - r.left
             h = r.bottom - r.top
             if w > 300 and h > 200:
-                found.append((is_grc, w * h, hwnd, title or "FiveM (grcWindow)"))
+                found.append((is_grc, w * h, int(hwnd), title or "FiveM (grcWindow)"))
         return True
 
     proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows(proc(cb), 0)
+    _LAST_ENUM_TIME = now
     if not found:
+        _LAST_ENUM_RESULT = (None, "")
         return None, ""
     found.sort(reverse=True)
-    return found[0][2], found[0][3]
+    _LAST_ENUM_RESULT = (found[0][2], found[0][3])
+    return _LAST_ENUM_RESULT
+
+
+def get_client_screen_rect(hwnd: Optional[int]) -> Optional[tuple[int, int, int, int]]:
+    """Return exact inner client canvas (left, top, width, height) of hwnd, excluding Windowed titlebars/borders."""
+    if hwnd and user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
+        r = wintypes.RECT()
+        if user32.GetClientRect(hwnd, ctypes.byref(r)):
+            pt = wintypes.POINT(0, 0)
+            user32.ClientToScreen(hwnd, ctypes.byref(pt))
+            if r.right > 300 and r.bottom > 200:
+                return int(pt.x), int(pt.y), int(r.right), int(r.bottom)
+    return None
 
 
 def get_game_rect(hwnd: Optional[int]) -> tuple[int, int, int, int]:
-    """Return (left, top, width, height) of the FiveM client area, or virtual screen fallback."""
-    if hwnd and user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
-        r = wintypes.RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(r))
-        pt = wintypes.POINT(0, 0)
-        user32.ClientToScreen(hwnd, ctypes.byref(pt))
-        if r.right > 300 and r.bottom > 200:
-            return pt.x, pt.y, r.right, r.bottom
+    """Return (left, top, width, height) of the FiveM client area, or Primary Monitor fallback (never 2-screen span)."""
+    crect = get_client_screen_rect(hwnd)
+    if crect is not None:
+        return crect
+    # Fallback to primary monitor (0, 0, SM_CXSCREEN, SM_CYSCREEN) rather than multi-monitor virtual span
+    pw = max(640, int(user32.GetSystemMetrics(0)))
+    ph = max(480, int(user32.GetSystemMetrics(1)))
+    return 0, 0, pw, ph
+
+
+def resolve_fivem_viewport(
+    sct=None,
+    monitor_idx: int = 0,
+    custom_region: Optional[dict] = None,
+) -> dict:
+    """
+    Bộ định vị & Auto-Scale cửa sổ FiveM dùng chung cho TẤT CẢ 6 turn:
+    - Tự động bắt khung vẽ thực tế (Client Area) của cửa sổ FiveM dù chơi Fullscreen Borderless hay Windowed,
+      ở bất kỳ độ phân giải nào (720p, 900p, 1080p, 2K, 4K) và trên bất kỳ màn hình nào (Màn 1, Màn 2...).
+    - Tính sẵn tỷ lệ co giãn (sx = Rộng/1920, sy = Cao/1080) để mọi tọa độ click & mẫu ảnh tự khớp 100%.
+    """
+    mons = sct.monitors[1:] if (sct is not None and len(sct.monitors) > 1) else []
+    virt = sct.monitors[0] if (sct is not None and len(sct.monitors) > 0) else None
+
+    hwnd, title = find_fivem_window()
+    crect = get_client_screen_rect(hwnd)
+
+    def _clamp_to_virt(l: int, t: int, w: int, h: int) -> tuple[int, int, int, int]:
+        if virt is None:
+            return l, t, max(64, w), max(64, h)
+        vx1, vy1 = virt["left"], virt["top"]
+        vx2, vy2 = vx1 + virt["width"], vy1 + virt["height"]
+        cl = max(vx1, min(vx2 - 64, l))
+        ct = max(vy1, min(vy2 - 64, t))
+        cw = max(64, min(vx2 - cl, w - (cl - l)))
+        ch = max(64, min(vy2 - ct, h - (ct - t)))
+        return cl, ct, cw, ch
+
+    def _mon_index_for_point(px: int, py: int) -> int:
+        for i, m in enumerate(mons, start=1):
+            if m["left"] <= px < m["left"] + m["width"] and m["top"] <= py < m["top"] + m["height"]:
+                return i
+        return 1
+
+    # 1) Nếu người dùng đã kéo chọn vùng quét thủ công hợp lệ trên 1 màn hình cụ thể
+    if custom_region and custom_region.get("width", 0) >= 15 and custom_region.get("height", 0) >= 15:
+        rcx = int(custom_region["left"] + custom_region["width"] // 2)
+        rcy = int(custom_region["top"] + custom_region["height"] // 2)
+        # Nếu cửa sổ FiveM cũng đang chứa tâm vùng chọn này -> lấy chuẩn khung cửa sổ FiveM!
+        if crect is not None:
+            gx, gy, gw, gh = crect
+            if gx <= rcx < gx + gw and gy <= rcy < gy + gh:
+                gx, gy, gw, gh = _clamp_to_virt(gx, gy, gw, gh)
+                m_idx = _mon_index_for_point(gx + gw // 2, gy + gh // 2)
+                return {
+                    "left": gx, "top": gy, "width": gw, "height": gh,
+                    "hwnd": hwnd, "title": title, "mon_idx": m_idx,
+                    "sx": gw / 1920.0, "sy": gh / 1080.0,
+                    "ui_scale": max(0.45, min(2.5, gh / 1080.0)),
+                }
+        for i, m in enumerate(mons, start=1):
+            if m["left"] <= rcx < m["left"] + m["width"] and m["top"] <= rcy < m["top"] + m["height"]:
+                mw, mh = int(m["width"]), int(m["height"])
+                return {
+                    "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
+                    "hwnd": hwnd, "title": title, "mon_idx": i,
+                    "sx": mw / 1920.0, "sy": mh / 1080.0,
+                    "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
+                }
+
+    # 2) Nếu người dùng ép cứng Màn hình 1..N trên combobox
+    idx = int(monitor_idx or 0)
+    if 1 <= idx <= len(mons):
+        m = mons[idx - 1]
+        # Nếu cửa sổ FiveM đang nằm ngay trên màn hình này (ví dụ chế độ Windowed 1280x720) -> bám sát khung FiveM!
+        if crect is not None:
+            gx, gy, gw, gh = crect
+            gcx, gcy = gx + gw // 2, gy + gh // 2
+            if m["left"] <= gcx < m["left"] + m["width"] and m["top"] <= gcy < m["top"] + m["height"]:
+                gx, gy, gw, gh = _clamp_to_virt(gx, gy, gw, gh)
+                return {
+                    "left": gx, "top": gy, "width": gw, "height": gh,
+                    "hwnd": hwnd, "title": title, "mon_idx": idx,
+                    "sx": gw / 1920.0, "sy": gh / 1080.0,
+                    "ui_scale": max(0.45, min(2.5, gh / 1080.0)),
+                }
+        mw, mh = int(m["width"]), int(m["height"])
+        return {
+            "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
+            "hwnd": hwnd, "title": title, "mon_idx": idx,
+            "sx": mw / 1920.0, "sy": mh / 1080.0,
+            "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
+        }
+
+    # 3) Chế độ Tự động (mặc định): bám thẳng vào khung cửa sổ FiveM thực tế trên bất kỳ màn hình nào!
+    if crect is not None:
+        gx, gy, gw, gh = _clamp_to_virt(*crect)
+        m_idx = _mon_index_for_point(gx + gw // 2, gy + gh // 2)
+        return {
+            "left": gx, "top": gy, "width": gw, "height": gh,
+            "hwnd": hwnd, "title": title, "mon_idx": m_idx,
+            "sx": gw / 1920.0, "sy": gh / 1080.0,
+            "ui_scale": max(0.45, min(2.5, gh / 1080.0)),
+        }
+
+    # 4) Khi chưa mở FiveM: lấy màn hình chính (Primary Monitor)
+    for i, m in enumerate(mons, start=1):
+        if m.get("is_primary") or (m["left"] == 0 and m["top"] == 0):
+            mw, mh = int(m["width"]), int(m["height"])
+            return {
+                "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
+                "hwnd": None, "title": "", "mon_idx": i,
+                "sx": mw / 1920.0, "sy": mh / 1080.0,
+                "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
+            }
+
+    if mons:
+        m = mons[0]
+        mw, mh = int(m["width"]), int(m["height"])
+        return {
+            "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
+            "hwnd": None, "title": "", "mon_idx": 1,
+            "sx": mw / 1920.0, "sy": mh / 1080.0,
+            "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
+        }
+
+    pw = max(640, int(user32.GetSystemMetrics(0)))
+    ph = max(480, int(user32.GetSystemMetrics(1)))
+    return {
+        "left": 0, "top": 0, "width": pw, "height": ph,
+        "hwnd": None, "title": "", "mon_idx": 1,
+        "sx": pw / 1920.0, "sy": ph / 1080.0,
+        "ui_scale": max(0.45, min(2.5, ph / 1080.0)),
+    }
+
+
+def scale_point_1080(vp: dict, x_1080: float, y_1080: float) -> tuple[int, int]:
+    """Quy đổi tọa độ điểm gốc 1920x1080 sang đúng vị trí thực tế trên cửa sổ FiveM hiện tại."""
     return (
-        user32.GetSystemMetrics(76),
-        user32.GetSystemMetrics(77),
-        user32.GetSystemMetrics(78),
-        user32.GetSystemMetrics(79),
+        int(vp["left"] + round(x_1080 * vp["sx"])),
+        int(vp["top"] + round(y_1080 * vp["sy"])),
     )
+
+
+def scale_rect_1080(
+    vp: dict, left_1080: float, top_1080: float, right_1080: float, bottom_1080: float
+) -> dict:
+    """Quy đổi hình chữ nhật gốc 1920x1080 sang vùng quét thực tế trên cửa sổ FiveM hiện tại."""
+    x1, y1 = scale_point_1080(vp, left_1080, top_1080)
+    x2, y2 = scale_point_1080(vp, right_1080, bottom_1080)
+    vx1, vy1 = vp["left"], vp["top"]
+    vx2, vy2 = vx1 + vp["width"], vy1 + vp["height"]
+    cl = max(vx1, min(vx2 - 16, x1))
+    ct = max(vy1, min(vy2 - 16, y1))
+    cw = max(16, min(vx2 - cl, x2 - cl))
+    ch = max(16, min(vy2 - ct, y2 - ct))
+    return {"left": cl, "top": ct, "width": cw, "height": ch}
+
+
+def validate_custom_region(custom_reg: Optional[dict], sct=None) -> Optional[dict]:
+    """Đảm bảo vùng custom người dùng lưu vẫn nằm trong màn hình hiện tại (tránh lỗi khi rút màn phụ / sang máy khác)."""
+    if not custom_reg or custom_reg.get("width", 0) < 15 or custom_reg.get("height", 0) < 15:
+        return None
+    if sct is not None and len(sct.monitors) > 0:
+        v = sct.monitors[0]
+        vx1, vy1 = v["left"], v["top"]
+        vx2, vy2 = vx1 + v["width"], vy1 + v["height"]
+        rl, rt = int(custom_reg["left"]), int(custom_reg["top"])
+        rw, rh = int(custom_reg["width"]), int(custom_reg["height"])
+        if rl < vx1 or rt < vy1 or (rl + rw) > vx2 or (rt + rh) > vy2:
+            return None
+    return {
+        "left": int(custom_reg["left"]),
+        "top": int(custom_reg["top"]),
+        "width": int(custom_reg["width"]),
+        "height": int(custom_reg["height"]),
+    }
+
+
+# ── Shared Hardware SendInput Click & Key Tap (multi-monitor & mixed-DPI safe) ──
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _WIN_MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _WIN_KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _WIN_INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _WIN_MOUSEINPUT), ("ki", _WIN_KEYBDINPUT)]
+
+
+class _WIN_INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("union", _WIN_INPUT_UNION)]
+
+
+def hardware_move_abs(x: int, y: int) -> None:
+    vx = user32.GetSystemMetrics(76)
+    vy = user32.GetSystemMetrics(77)
+    vw = max(1, user32.GetSystemMetrics(78))
+    vh = max(1, user32.GetSystemMetrics(79))
+    nx = int((x - vx) * 65535 / max(1, vw - 1))
+    ny = int((y - vy) * 65535 / max(1, vh - 1))
+    inp = _WIN_INPUT(type=0)
+    inp.union.mi = _WIN_MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=0x0001 | 0x8000 | 0x4000, time=0, dwExtraInfo=0)
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_WIN_INPUT))
+
+
+def hardware_click(x: int, y: int) -> None:
+    """Click chuột phần cứng chuẩn xác trên mọi màn hình (kể cả tọa độ âm Màn phụ & lệch DPI)."""
+    hardware_move_abs(x - 2, y)
+    time.sleep(0.025)
+    hardware_move_abs(x, y)
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.035)
+    down = _WIN_INPUT(type=0)
+    down.union.mi = _WIN_MOUSEINPUT(0, 0, 0, 0x0002, 0, 0)
+    up = _WIN_INPUT(type=0)
+    up.union.mi = _WIN_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0)
+    user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_WIN_INPUT))
+    time.sleep(0.045)
+    user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_WIN_INPUT))
+
+
+def hardware_key_tap(vk: int, scan: int, hold: float = 0.05) -> None:
+    """Gửi đồng thời cả Virtual-Key + Hardware ScanCode để mọi bàn phím / laptop đều nhận 100%."""
+    down = _WIN_INPUT(type=1)
+    down.union.ki = _WIN_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0, time=0, dwExtraInfo=0)
+    up = _WIN_INPUT(type=1)
+    up.union.ki = _WIN_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0x0002, time=0, dwExtraInfo=0)
+    user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_WIN_INPUT))
+    time.sleep(hold)
+    user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_WIN_INPUT))
 
 
 def force_activate_window(hwnd: Optional[int], wait_sec: float = 0.025) -> None:

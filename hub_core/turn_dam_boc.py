@@ -15,11 +15,10 @@ import pydirectinput
 from .win32_utils import (
     BaseTurnWorker,
     create_mss,
-    find_fivem_window,
     force_activate_window,
-    get_game_rect,
     grab_bgr,
     is_admin,
+    resolve_fivem_viewport,
     user32,
 )
 
@@ -121,25 +120,26 @@ def pink_mask(bgr: np.ndarray) -> np.ndarray:
     return pink | mint
 
 
-def bar_mask(bgr: np.ndarray) -> np.ndarray:
-    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (hỗ trợ cả Xanh Mint lẫn Hồng tím)."""
+def bar_mask(bgr: np.ndarray, sy: float = 1.0) -> np.ndarray:
+    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (hỗ trợ cả Xanh Mint lẫn Hồng tím, tự co giãn theo độ phân giải)."""
     b = bgr[..., 0].astype(np.int16)
     g = bgr[..., 1].astype(np.int16)
     r = bgr[..., 2].astype(np.int16)
     pink_bar = (r > 150) & (b > 150) & (np.abs(r - b) < 60) & (r - g > 35)
     mint_bar = (g > 135) & (g - r > 20) & (b > 85) & (g >= b) & (g - b <= 110)
     m = (pink_bar | mint_bar).astype(np.uint8)
-    return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, 15), np.uint8))
+    kw = max(9, int(round(15 * sy)))
+    return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, kw), np.uint8))
 
 
-def analyze_panel(bgr: np.ndarray, min_h: int):
+def analyze_panel(bgr: np.ndarray, min_h: int, sy: float = 1.0):
     m = pink_mask(bgr).astype(np.uint8)
     _, _, st, _ = cv2.connectedComponentsWithStats(m)
     big, thin = [], []
     for x, y, w, h, area in st[1:]:
         if h >= min_h and area >= 0.6 * w * h:
             big.append((x, y, w, h, w / h))
-    _, _, st2, _ = cv2.connectedComponentsWithStats(bar_mask(bgr))
+    _, _, st2, _ = cv2.connectedComponentsWithStats(bar_mask(bgr, sy))
     for x, y, w, h, area in st2[1:]:
         if h <= max(4, min_h // 6) and w >= min_h * 3:
             thin.append((x, y, w, h))
@@ -195,38 +195,46 @@ class DamBocTurnWorker(BaseTurnWorker):
         if self.stop_event.is_set():
             return
 
-        hwnd, title = find_fivem_window()
-        admin_ok = is_admin()
-        rect = get_game_rect(hwnd)
-        if hwnd:
-            self.on_log(f"[Đấm Bốc] Kết nối FiveM: {title} | Vùng: {rect} | Admin: {'CÓ' if admin_ok else 'KHÔNG'}")
-            force_activate_window(hwnd, wait_sec=0.05)
-        else:
-            self.on_log(f"[Đấm Bốc] Chưa thấy cửa sổ FiveM -> quét toàn màn hình: {rect} | Admin: {'CÓ' if admin_ok else 'KHÔNG'}")
-        if not admin_ok:
-            self.on_log("[!] Cảnh báo: Chưa chạy quyền Admin, FiveM có thể chặn phím/chuột!")
-
-        self.on_status("Đang quét bảng Bao Đấm...", "#2ecc71", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
-
-        row_box = None
-        last_press = {"q": 0.0, "d": 0.0}
-        pressed_waiting = None
-        last_lit_time = 0.0
-        last_full_scan = 0.0
-        last_status = 0.0
-        warned_send_fail = False
-
         with create_mss() as sct:
-            while not self.stop_event.is_set():
-                if not hwnd or not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
-                    new_hwnd, new_title = find_fivem_window()
-                    if new_hwnd and new_hwnd != hwnd:
-                        hwnd = new_hwnd
-                        self.on_log(f"[Đấm Bốc] Đã tìm lại cửa sổ FiveM: {new_title} | Vùng: {get_game_rect(hwnd)}")
+            vp0 = resolve_fivem_viewport(sct)
+            hwnd = vp0["hwnd"]
+            admin_ok = is_admin()
+            rect0 = (vp0["left"], vp0["top"], vp0["width"], vp0["height"])
+            if hwnd:
+                self.on_log(
+                    f"[Đấm Bốc] Kết nối FiveM ({vp0['title']}) | Màn {vp0['mon_idx']} {vp0['width']}x{vp0['height']} | "
+                    f"Admin: {'CÓ' if admin_ok else 'KHÔNG'}"
+                )
+                force_activate_window(hwnd, wait_sec=0.05)
+            else:
+                self.on_log(
+                    f"[Đấm Bốc] Chưa thấy FiveM -> quét Màn {vp0['mon_idx']} {rect0} | Admin: {'CÓ' if admin_ok else 'KHÔNG'}"
+                )
+            if not admin_ok:
+                self.on_log("[!] Cảnh báo: Chưa chạy quyền Admin, FiveM có thể chặn phím/chuột!")
 
-                gx, gy, gw, gh = get_game_rect(hwnd)
+            self.on_status("Đang quét bảng Bao Đấm...", "#2ecc71", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
+
+            row_box = None
+            last_press = {"q": 0.0, "d": 0.0}
+            pressed_waiting = None
+            last_lit_time = 0.0
+            last_full_scan = 0.0
+            last_status = 0.0
+            warned_send_fail = False
+
+            while not self.stop_event.is_set():
+                vp = resolve_fivem_viewport(sct)
+                if vp["hwnd"] and vp["hwnd"] != hwnd:
+                    hwnd = vp["hwnd"]
+                    self.on_log(f"[Đấm Bốc] Đã đồng bộ cửa sổ FiveM: {vp['width']}x{vp['height']} (Màn {vp['mon_idx']})")
+                else:
+                    hwnd = vp["hwnd"]
+
+                gx, gy, gw, gh = vp["left"], vp["top"], vp["width"], vp["height"]
+                sy = vp["ui_scale"]
                 area = {"left": gx, "top": gy, "width": gw, "height": gh}
-                min_h = max(14, int(min(gh, 1440) * 0.025))
+                min_h = max(12, int(round(gh * 0.025)))
 
                 if self.debug_request.is_set():
                     self.debug_request.clear()
@@ -286,7 +294,7 @@ class DamBocTurnWorker(BaseTurnWorker):
                         last_status = now
                         self.on_log("[!] Không chụp được màn hình (chuyển game sang Borderless/Windowed).")
                     continue
-                res = analyze_panel(bgr, min_h)
+                res = analyze_panel(bgr, min_h, sy)
 
                 if now - last_status > 1.5 and res[0] == "none":
                     last_status = now
