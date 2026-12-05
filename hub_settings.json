@@ -1,4 +1,29 @@
 {
-  "ui_scale": 0.62,
-  "always_on_top": true
+  "ui_scale": 0.73,
+  "always_on_top": true,
+  "selected_turn_id": "vat_sua_bo",
+  "turn_params": {
+    "audition": {
+      "space_lead_px": 3.0,
+      "limit_12key_50pct": false
+    },
+    "cau_ca": {
+      "confirm_x": 1090,
+      "confirm_y": 645,
+      "custom_confirm": false,
+      "roi_left": 1186,
+      "roi_top": 396,
+      "roi_right": 1500,
+      "roi_bottom": 689,
+      "custom_roi": false,
+      "wait_between_cycles": 3.0
+    },
+    "mo_rac": {
+      "interval_seconds": 11.3
+    },
+    "ra_xe": {
+      "notches_per_roll": 15,
+      "pause_between_rolls": 0.5
+    }
+  }
 }

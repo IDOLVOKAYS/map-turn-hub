@@ -49,6 +49,8 @@ from hub_core.cyber_widgets import (
     CyberHeroButton,
     CyberNavButton,
     CyberRootFrame,
+    CyberSettingsDialog,
+    MiniHudOverlay,
     NeonMLogoWidget,
     NeonToggleSwitch,
     ScreenSnipper,
@@ -67,9 +69,12 @@ from hub_core.turn_chat_cay import (
 )
 from hub_core.turn_dam_boc import DamBocTurnWorker
 from hub_core.turn_mo_rac import MoRacTurnWorker
+from hub_core.turn_ra_xe import RaXeTurnWorker
 from hub_core.turn_vat_sua_bo import (
+    SCAN_CHECK_PATH as VSB_SCAN_CHECK_PATH,
     TEMPLATE_PATH,
     VatSuaBoTurnWorker,
+    get_game_monitor,
     list_monitors,
     load_config,
     save_config,
@@ -84,7 +89,9 @@ from hub_core.win32_utils import (
     VK_OEM_6,
     create_mss,
     is_admin,
+    resolve_fivem_viewport,
     user32,
+    vk_to_name,
 )
 
 HUB_SETTINGS_PATH = Path(__file__).resolve().parent / "hub_settings.json"
@@ -197,6 +204,21 @@ TURN_META = [
             'chặt cây  •  Tự mở túi kéo gỗ xuống ĐỒ DƯỚI ĐẤT khi đầy.'
         ),
         "settings_title": "Cài đặt Chặt Cây PRO [E]",
+    },
+    {
+        "id": "ra_xe",
+        "nav_label": "Rã Xe Max",
+        "title_main": "AUTO RÃ XE",
+        "title_accent": "MAX",
+        "plain_title": "AUTO RÃ XE MAX",
+        "desc_template": (
+            'Auto lăn chuột xuống siêu tốc theo nhịp  •  Phím '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">[ / ]</span> chỉnh nấc, '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">- / =</span> chỉnh nhịp.'
+        ),
+        "settings_title": "Cài đặt Rã Xe Max (Auto Lăn Chuột)",
     },
 ]
 
@@ -549,6 +571,8 @@ class MapTurnHubWindow(QMainWindow):
         self.is_snipping = False
         self._active_snipper: ScreenSnipper | None = None
         self._active_snippers: list[ScreenSnipper] = []
+        self._vsb_last_scan_bgr: np.ndarray | None = None
+        self._vsb_last_scan_info: str = ""
         self._ccay_last_scan_bgr: np.ndarray | None = None
         self._ccay_last_scan_info: str = ""
 
@@ -558,14 +582,21 @@ class MapTurnHubWindow(QMainWindow):
             max(MIN_SCALE, min(MAX_SCALE, self.hub_cfg.get("ui_scale", DEFAULT_SCALE)))
         )
         self.ui_scale = self.target_phys_scale
+        self.toggle_vk = int(self.hub_cfg.get("toggle_vk", VK_F3))
+        self.stop_vk = int(self.hub_cfg.get("stop_vk", VK_END))
+        self.mini_hud_enabled = bool(self.hub_cfg.get("mini_hud_enabled", True))
+        self.mini_hud_pos = str(self.hub_cfg.get("mini_hud_pos", "top_left"))
+        self.is_editing_hotkey = False
+        self.mini_hud = MiniHudOverlay()
+        self._last_hud_vp_check = 0.0
+        self._cached_hud_vp: dict | None = None
 
         # Shared config for Vắt Sữa Bò & Chặt Cây
         self.vsb_cfg = load_config()
         self.ccay_cfg = load_chat_cay_config()
         self.monitors = list_monitors()
-        primary_idx = next((idx for idx, _m, pri in self.monitors if pri), 1) if self.monitors else 1
-        if self.vsb_cfg.get("monitor_index") is None and self.monitors:
-            self.vsb_cfg["monitor_index"] = primary_idx
+        if self.vsb_cfg.get("monitor_index") is None:
+            self.vsb_cfg["monitor_index"] = 0
             save_config(self.vsb_cfg)
 
         # Default OFF so Windows 11 keeps FiveM in hardware DirectFlip mode (zero game FPS drop)
@@ -575,7 +606,7 @@ class MapTurnHubWindow(QMainWindow):
         self.selected_turn_id = "audition"
         self.active_running_turn_id: str | None = None
 
-        # Instantiate all 5 workers
+        # Instantiate all 6 workers
         self.workers = {
             "audition": AuditionTurnWorker(
                 on_log=lambda m: self._post_log("audition", m),
@@ -585,6 +616,8 @@ class MapTurnHubWindow(QMainWindow):
                 on_log=lambda m: self._post_log("vat_sua_bo", m),
                 on_status=lambda t, c, d: self._post_status("vat_sua_bo", t, c, d),
                 cfg=self.vsb_cfg,
+                get_hub_hwnd=lambda: int(self.winId()),
+                on_scan_preview=lambda img, info: self.ui_queue.put(("vsb_scan_preview", img, info)),
             ),
             "cau_ca": CauCaTurnWorker(
                 on_log=lambda m: self._post_log("cau_ca", m),
@@ -608,6 +641,11 @@ class MapTurnHubWindow(QMainWindow):
                 get_hub_hwnd=lambda: int(self.winId()),
                 on_scan_preview=lambda img, info: self.ui_queue.put(("ccay_scan_preview", img, info)),
             ),
+            "ra_xe": RaXeTurnWorker(
+                on_log=lambda m: self._post_log("ra_xe", m),
+                on_status=lambda t, c, d: self._post_status("ra_xe", t, c, d),
+                get_hub_hwnd=lambda: int(self.winId()),
+            ),
         }
 
         self.nav_buttons: dict[str, CyberNavButton] = {}
@@ -616,11 +654,17 @@ class MapTurnHubWindow(QMainWindow):
         self._scalable_action_btns: list[tuple[QPushButton, int]] = []
 
         self._build_ui()
+        self._restore_saved_turn_params()
         self._install_zoom_shortcuts()
         self._load_vsb_template_preview()
         self._load_ccay_template_preview()
-        self._select_turn("audition", initial=True)
+        saved_tid = str(self.hub_cfg.get("selected_turn_id", "audition"))
+        if saved_tid not in self.panel_indices:
+            saved_tid = "audition"
+        self._select_turn(saved_tid, initial=True)
         self._apply_scale(self.ui_scale, resize_window=True, save=False)
+        self._refresh_hotkey_labels()
+        self._sync_mini_hud()
 
         # Debounce timer for auto-scaling when manually dragging window edges
         self._auto_fit_timer = QTimer(self)
@@ -881,8 +925,8 @@ class MapTurnHubWindow(QMainWindow):
         self.hero_btn.set_ui_scale(s)
 
         # Settings card
-        self.set_lay.setContentsMargins(_px(14, s, 9), _px(10, s, 7), _px(14, s, 9), _px(11, s, 7))
-        self.set_lay.setSpacing(_px(8, s, 5))
+        self.set_lay.setContentsMargins(_px(14, s, 9), _px(8, s, 5), _px(14, s, 9), _px(8, s, 5))
+        self.set_lay.setSpacing(_px(6, s, 4))
         self.gear_lbl.setPixmap(make_ui_pixmap("gear", "#c4b5fd", _px(17, s, 13)))
         self.settings_title_lbl.setStyleSheet(
             f"color: #ffffff; font-size: {_px(13.5, s, 10)}px; font-weight: 800;"
@@ -893,17 +937,18 @@ class MapTurnHubWindow(QMainWindow):
         i_sz = _px(17, s, 13)
         self.aud_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
         self.mr_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
-        for ico in (self.aud_info_ico, self.cc_info_ico, self.db_info_ico, self.mr_info_ico):
+        self.rx_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
+        for ico in (self.aud_info_ico, self.cc_info_ico, self.db_info_ico, self.mr_info_ico, self.rx_info_ico):
             ico.setPixmap(make_ui_pixmap("info", "#38bdf8", i_sz))
 
         info_font = f"color: #b7c4e6; font-size: {_px(11.5, s, 9)}px;"
-        for lbl in (self.aud_info_txt, self.cc_info_txt, self.db_info_txt, self.mr_info_txt):
+        for lbl in (self.aud_info_txt, self.cc_info_txt, self.db_info_txt, self.mr_info_txt, self.rx_info_txt):
             lbl.setStyleSheet(info_font)
 
         for cb in self._scalable_checkboxes:
             cb.set_ui_scale(s)
         for btn, base_h in self._scalable_action_btns:
-            btn.setFixedHeight(_px(base_h, s, 24))
+            btn.setFixedHeight(_px(base_h, s, 21))
 
         self.cc_cx_edit.setFixedWidth(_px(72, s, 50))
         self.cc_cy_edit.setFixedWidth(_px(72, s, 50))
@@ -915,11 +960,13 @@ class MapTurnHubWindow(QMainWindow):
         self.lh_lbl.setStyleSheet(
             f"color: #dbe4ff; font-size: {_px(10.5, s, 8)}px; font-weight: 800; letter-spacing: 0.7px;"
         )
-        self.log_box.setFixedHeight(_px(94, s, 54))
+        self.log_box.setFixedHeight(_px(86, s, 46))
 
         # Keep template previews crisp
         self._load_vsb_template_preview()
         self._load_ccay_template_preview()
+        if self._vsb_last_scan_bgr is not None:
+            self._vsb_update_scan_thumb(self._vsb_last_scan_bgr, self._vsb_last_scan_info)
         if self._ccay_last_scan_bgr is not None:
             self._ccay_update_scan_thumb(self._ccay_last_scan_bgr, self._ccay_last_scan_info)
 
@@ -1050,6 +1097,18 @@ class MapTurnHubWindow(QMainWindow):
         zb_lay.addWidget(self.zoom_in_btn)
 
         self.tb_lay.addWidget(self.zoom_bar)
+        self.tb_lay.addSpacing(4)
+
+        self.btn_settings = QPushButton("⚙ Phím && HUD")
+        self.btn_settings.setObjectName("ZoomPctBtn")
+        self.btn_settings.setToolTip("Đổi phím nóng Bật/Tắt (F2, ~, Mouse4...) & cài đặt thanh Mini HUD")
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings.setStyleSheet(
+            "background: rgba(124, 58, 237, 0.25); border: 1px solid #8b5cf6; "
+            "border-radius: 7px; color: #e9d5ff; font-weight: 700; padding: 2px 8px;"
+        )
+        self.btn_settings.clicked.connect(self._open_hotkey_settings)
+        self.tb_lay.addWidget(self.btn_settings)
         self.tb_lay.addSpacing(4)
 
         self.btn_min = QPushButton("—")
@@ -1209,6 +1268,9 @@ class MapTurnHubWindow(QMainWindow):
 
         self.f3_badge = QFrame()
         self.f3_badge.setObjectName("F3Badge")
+        self.f3_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.f3_badge.setToolTip("Bấm để đổi phím nóng Bật/Tắt hoặc chỉnh Mini HUD")
+        self.f3_badge.mousePressEvent = lambda _ev: self._open_hotkey_settings()
         f3_lay = QHBoxLayout(self.f3_badge)
         f3_lay.setContentsMargins(10, 0, 12, 0)
         f3_lay.setSpacing(5)
@@ -1282,6 +1344,7 @@ class MapTurnHubWindow(QMainWindow):
         self._build_panel_dam_boc()
         self._build_panel_mo_rac()
         self._build_panel_chat_cay()
+        self._build_panel_ra_xe()
 
         self.mf_lay.addWidget(settings_card, 1)
 
@@ -1402,93 +1465,144 @@ class MapTurnHubWindow(QMainWindow):
     def _build_panel_vat_sua_bo(self):
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 2, 4, 2)
-        lay.setSpacing(7)
+        lay.setContentsMargins(0, 0, 2, 0)
+        lay.setSpacing(4)
 
-        tpl_card = QFrame()
-        tpl_card.setObjectName("SubRowCard")
-        tc_lay = QVBoxLayout(tpl_card)
-        tc_lay.setContentsMargins(10, 7, 10, 8)
-        tc_lay.setSpacing(6)
-
-        tr = QHBoxLayout()
-        t_lbl = QLabel("Mẫu nhận diện [E] VẮT SỮA BÒ:")
-        t_lbl.setStyleSheet("font-weight: 700; color: #e2e8ff;")
-        tr.addWidget(t_lbl)
-        tr.addStretch()
-        self.vsb_tpl_preview = QLabel("Chưa có mẫu")
-        self.vsb_tpl_preview.setStyleSheet(
-            "background: #0b0e1c; border: 1px solid rgba(110,124,225,0.35); border-radius: 6px; padding: 2px 6px;"
-        )
-        tr.addWidget(self.vsb_tpl_preview)
-        tc_lay.addLayout(tr)
-
-        br = QHBoxLayout()
-        br.setSpacing(6)
-        cap_btn = QPushButton("Chụp mẫu E")
-        cap_btn.setObjectName("CyberActionBtn")
-        cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        cap_btn.clicked.connect(self._vsb_capture_template)
-        self._scalable_action_btns.append((cap_btn, 30))
-        br.addWidget(cap_btn, 1)
-
-        self.vsb_region_btn = QPushButton(self._vsb_region_btn_text())
-        self.vsb_region_btn.setObjectName("CyberSubBtn")
-        self.vsb_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.vsb_region_btn.clicked.connect(self._vsb_select_region)
-        self._scalable_action_btns.append((self.vsb_region_btn, 30))
-        br.addWidget(self.vsb_region_btn, 1)
-
-        rst_reg = QPushButton("↺")
-        rst_reg.setObjectName("CyberSubBtn")
-        rst_reg.setFixedWidth(30)
-        rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
-        rst_reg.clicked.connect(self._vsb_reset_region)
-        self._scalable_action_btns.append((rst_reg, 30))
-        br.addWidget(rst_reg)
-        tc_lay.addLayout(br)
-
-        mr = QHBoxLayout()
-        mr.setSpacing(6)
-        mr.addWidget(QLabel("Màn hình:"))
         self.monitor_labels = [
             f"Màn {idx} ({m['width']}x{m['height']}{' - Chính' if pri else ''})"
             for idx, m, pri in self.monitors
         ] or ["Màn 1"]
+
+        tpl_card = QFrame()
+        tpl_card.setObjectName("SubRowCard")
+        tc_lay = QVBoxLayout(tpl_card)
+        tc_lay.setContentsMargins(10, 4, 10, 5)
+        tc_lay.setSpacing(4)
+
+        # Hàng 1: Mẫu [E] + trạng thái Minigame + Đổi mẫu + Vùng Minigame
+        tr = QHBoxLayout()
+        tr.setSpacing(6)
+        t_lbl = QLabel("Mẫu [E]:")
+        t_lbl.setStyleSheet("font-weight: 700; color: #e2e8ff;")
+        tr.addWidget(t_lbl)
+
+        self.vsb_tpl_preview = QLabel("Chưa có")
+        self.vsb_tpl_preview.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid #353e78; border-radius: 6px; padding: 1px 4px;"
+        )
+        tr.addWidget(self.vsb_tpl_preview)
+
+        self.vsb_tpl_status = QLabel("")
+        self.vsb_tpl_status.setObjectName("ValuePill")
+        tr.addWidget(self.vsb_tpl_status)
+        tr.addStretch()
+
+        cap_btn = QPushButton("Đổi mẫu")
+        cap_btn.setObjectName("CyberSubBtn")
+        cap_btn.setToolTip("Chỉ cần bấm nếu server thay đổi giao diện chữ [E] VẮT SỮA BÒ")
+        cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cap_btn.clicked.connect(self._vsb_capture_template)
+        self._scalable_action_btns.append((cap_btn, 26))
+        tr.addWidget(cap_btn)
+
+        self.vsb_mg_btn = QPushButton(self._vsb_mg_btn_text())
+        self.vsb_mg_btn.setObjectName("CyberActionBtn")
+        self.vsb_mg_btn.setToolTip("Kéo chọn vùng chứa vòng tròn Minigame (hoặc để Tự động giữa màn hình)")
+        self.vsb_mg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vsb_mg_btn.clicked.connect(self._vsb_select_mg_region)
+        self._scalable_action_btns.append((self.vsb_mg_btn, 26))
+        tr.addWidget(self.vsb_mg_btn)
+
+        rst_mg = QPushButton("↺")
+        rst_mg.setObjectName("CyberSubBtn")
+        rst_mg.setFixedWidth(28)
+        rst_mg.setToolTip("Đặt lại vùng Minigame về Tự động")
+        rst_mg.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_mg.clicked.connect(self._vsb_reset_mg_region)
+        self._scalable_action_btns.append((rst_mg, 26))
+        tr.addWidget(rst_mg)
+        tc_lay.addLayout(tr)
+
+        # Hàng 2: Chọn Màn hình + Kéo chọn vùng quét E + Đặt lại
+        mr = QHBoxLayout()
+        mr.setSpacing(6)
+        mr.addWidget(QLabel("Màn:"))
+        self.vsb_mon_labels = ["Tự động (theo FiveM)"] + self.monitor_labels
         self.vsb_mon_combo = QComboBox()
-        self.vsb_mon_combo.addItems(self.monitor_labels)
-        cur_idx = self.vsb_cfg.get("monitor_index", 1)
-        cur_pos = next((i for i, (idx, _m, _p) in enumerate(self.monitors) if idx == cur_idx), 0)
+        self.vsb_mon_combo.addItems(self.vsb_mon_labels)
+        cur_idx = int(self.vsb_cfg.get("monitor_index", 0) or 0)
+        cur_pos = cur_idx if 0 <= cur_idx < len(self.vsb_mon_labels) else 0
         self.vsb_mon_combo.setCurrentIndex(cur_pos)
         self.vsb_mon_combo.currentIndexChanged.connect(self._vsb_on_monitor_change)
         mr.addWidget(self.vsb_mon_combo, 1)
 
-        self.vsb_mg_btn = QPushButton(self._vsb_mg_btn_text())
-        self.vsb_mg_btn.setObjectName("CyberSubBtn")
-        self.vsb_mg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.vsb_mg_btn.clicked.connect(self._vsb_select_mg_region)
-        self._scalable_action_btns.append((self.vsb_mg_btn, 28))
-        mr.addWidget(self.vsb_mg_btn, 1)
+        self.vsb_region_btn = QPushButton(self._vsb_region_btn_text())
+        self.vsb_region_btn.setObjectName("CyberSubBtn")
+        self.vsb_region_btn.setToolTip("Kéo chọn vùng quét [E] trực tiếp trên bất kỳ màn hình nào")
+        self.vsb_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vsb_region_btn.clicked.connect(self._vsb_select_region)
+        self._scalable_action_btns.append((self.vsb_region_btn, 26))
+        mr.addWidget(self.vsb_region_btn, 1)
 
-        rst_mg = QPushButton("↺")
-        rst_mg.setObjectName("CyberSubBtn")
-        rst_mg.setFixedWidth(30)
-        rst_mg.setCursor(Qt.CursorShape.PointingHandCursor)
-        rst_mg.clicked.connect(self._vsb_reset_mg_region)
-        self._scalable_action_btns.append((rst_mg, 28))
-        mr.addWidget(rst_mg)
+        rst_reg = QPushButton("↺")
+        rst_reg.setObjectName("CyberSubBtn")
+        rst_reg.setFixedWidth(28)
+        rst_reg.setToolTip("Đặt lại vùng quét [E] mặc định bên phải màn hình")
+        rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_reg.clicked.connect(self._vsb_reset_region)
+        self._scalable_action_btns.append((rst_reg, 26))
+        mr.addWidget(rst_reg)
         tc_lay.addLayout(mr)
+
+        # Hàng 3: Ảnh kiểm tra thực tế (vẽ cả khung Xanh vùng [E] và khung Tím vùng Minigame!)
+        sr = QHBoxLayout()
+        sr.setSpacing(6)
+        chk_lbl = QLabel("Ảnh quét:")
+        chk_lbl.setStyleSheet("font-weight: 700; color: #7dd3fc;")
+        sr.addWidget(chk_lbl)
+
+        self.vsb_scan_thumb = QLabel("Bật F3 tự chụp kiểm tra")
+        self.vsb_scan_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vsb_scan_thumb.setToolTip("Bấm vào đây để mở ảnh toàn màn hình (có khung Xanh [E] & khung Tím Minigame)")
+        self.vsb_scan_thumb.mousePressEvent = lambda _ev: self._vsb_open_scan_check()
+        self.vsb_scan_thumb.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid #22c55e; border-radius: 6px; padding: 1px 6px; color: #86efac;"
+        )
+        sr.addWidget(self.vsb_scan_thumb)
+
+        self.vsb_scan_info = QLabel("")
+        self.vsb_scan_info.setObjectName("ValuePill")
+        self.vsb_scan_info.hide()
+        sr.addWidget(self.vsb_scan_info)
+        sr.addStretch()
+
+        snap_test_btn = QPushButton("Chụp thử")
+        snap_test_btn.setObjectName("CyberSubBtn")
+        snap_test_btn.setToolTip("Chụp ngay 1 tấm kiểm tra cả vùng [E] lẫn vùng Minigame")
+        snap_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        snap_test_btn.clicked.connect(self._vsb_snap_test)
+        self._scalable_action_btns.append((snap_test_btn, 25))
+        sr.addWidget(snap_test_btn)
+
+        open_chk_btn = QPushButton("Xem ảnh lớn")
+        open_chk_btn.setObjectName("CyberActionBtn")
+        open_chk_btn.setToolTip("Mở ảnh toàn màn hình có vẽ khung Xanh vùng [E] và khung Tím vùng Minigame")
+        open_chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_chk_btn.clicked.connect(self._vsb_open_scan_check)
+        self._scalable_action_btns.append((open_chk_btn, 25))
+        sr.addWidget(open_chk_btn)
+        tc_lay.addLayout(sr)
         lay.addWidget(tpl_card)
 
         # 2-column sliders
         sl_card = QFrame()
         sl_card.setObjectName("SubRowCard")
         sl_row = QHBoxLayout(sl_card)
-        sl_row.setContentsMargins(10, 7, 10, 8)
+        sl_row.setContentsMargins(10, 5, 10, 6)
         sl_row.setSpacing(14)
 
         col_l = QVBoxLayout()
-        col_l.setSpacing(4)
+        col_l.setSpacing(3)
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Ngưỡng nhận diện:"))
         r1.addStretch()
@@ -1505,7 +1619,7 @@ class MapTurnHubWindow(QMainWindow):
         sl_row.addLayout(col_l, 1)
 
         col_r = QVBoxLayout()
-        col_r.setSpacing(4)
+        col_r.setSpacing(3)
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Chờ giữa 2 lần E:"))
         r2.addStretch()
@@ -1525,26 +1639,20 @@ class MapTurnHubWindow(QMainWindow):
         cb_card = QFrame()
         cb_card.setObjectName("SubRowCard")
         cb_lay = QVBoxLayout(cb_card)
-        cb_lay.setContentsMargins(10, 4, 10, 4)
-        cb_lay.setSpacing(2)
+        cb_lay.setContentsMargins(10, 3, 10, 4)
+        cb_lay.setSpacing(1)
 
-        self.vsb_auto_mg_cb = CyberCheckBox("Tự giải minigame vòng tròn sau khi ấn E")
+        self.vsb_auto_mg_cb = CyberCheckBox("Tự giải minigame vòng tròn WASD sau khi ấn E")
         self.vsb_auto_mg_cb.setChecked(bool(self.vsb_cfg["auto_minigame"]))
         self.vsb_auto_mg_cb.toggled.connect(self._vsb_save_checks)
         self._scalable_checkboxes.append(self.vsb_auto_mg_cb)
         cb_lay.addWidget(self.vsb_auto_mg_cb)
 
-        self.vsb_once_cb = CyberCheckBox("Chỉ ấn E 1 lần mỗi khi hiện chữ")
+        self.vsb_once_cb = CyberCheckBox("Chỉ ấn E 1 lần mỗi khi hiện chữ (tự nhường phím khi Alt+Tab)")
         self.vsb_once_cb.setChecked(bool(self.vsb_cfg["once_per_appear"]))
         self.vsb_once_cb.toggled.connect(self._vsb_save_checks)
         self._scalable_checkboxes.append(self.vsb_once_cb)
         cb_lay.addWidget(self.vsb_once_cb)
-
-        self.vsb_multi_cb = CyberCheckBox("Quét đa tỷ lệ (nếu khác độ phân giải)")
-        self.vsb_multi_cb.setChecked(bool(self.vsb_cfg["multi_scale"]))
-        self.vsb_multi_cb.toggled.connect(self._vsb_save_checks)
-        self._scalable_checkboxes.append(self.vsb_multi_cb)
-        cb_lay.addWidget(self.vsb_multi_cb)
         lay.addWidget(cb_card)
         lay.addStretch()
 
@@ -1588,8 +1696,8 @@ class MapTurnHubWindow(QMainWindow):
         cl.addLayout(r1)
 
         r2 = QHBoxLayout()
-        self.cc_roi_lbl = QLabel("Vùng hồ (ROI): (1186, 396) → (1500, 689)")
-        self.cc_roi_lbl.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        self.cc_roi_lbl = QLabel("Vùng hồ: Tự động co giãn theo cửa sổ FiveM (gốc 1080p)")
+        self.cc_roi_lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
         r2.addWidget(self.cc_roi_lbl)
         r2.addStretch()
         roi_btn = QPushButton("Kéo chọn vùng hồ")
@@ -1744,102 +1852,55 @@ class MapTurnHubWindow(QMainWindow):
     def _build_panel_chat_cay(self):
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 2, 4, 2)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 2, 0)
+        lay.setSpacing(4)
 
         tpl_card = QFrame()
         tpl_card.setObjectName("SubRowCard")
         tc_lay = QVBoxLayout(tpl_card)
-        tc_lay.setContentsMargins(10, 6, 10, 7)
-        tc_lay.setSpacing(5)
+        tc_lay.setContentsMargins(10, 4, 10, 5)
+        tc_lay.setSpacing(4)
 
-        # Hàng 1: Mẫu [E] + trạng thái mẫu phụ
+        # Hàng 1: Mẫu [E] + trạng thái bộ mẫu + nút Đổi mẫu gọn + Test Vứt Gỗ (F10)
         tr = QHBoxLayout()
         tr.setSpacing(6)
         t_lbl = QLabel("Mẫu [E]:")
         t_lbl.setStyleSheet("font-weight: 700; color: #e2e8ff;")
         tr.addWidget(t_lbl)
+
         self.ccay_tpl_preview = QLabel("Chưa có")
         self.ccay_tpl_preview.setStyleSheet(
-            "background: #0b0e1c; border: 1px solid #353e78; border-radius: 6px; padding: 2px 5px;"
+            "background: #0b0e1c; border: 1px solid #353e78; border-radius: 6px; padding: 1px 4px;"
         )
         tr.addWidget(self.ccay_tpl_preview)
-        tr.addStretch()
+
         self.ccay_tpl_status = QLabel("")
         self.ccay_tpl_status.setObjectName("ValuePill")
         tr.addWidget(self.ccay_tpl_status)
-        tc_lay.addLayout(tr)
+        tr.addStretch()
 
-        # Hàng 2: Ảnh vùng quét kiểm tra thực tế (tự chụp khi bật F3 hoặc bấm Chụp thử)
-        sr = QHBoxLayout()
-        sr.setSpacing(6)
-        chk_lbl = QLabel("Ảnh quét:")
-        chk_lbl.setStyleSheet("font-weight: 700; color: #7dd3fc;")
-        sr.addWidget(chk_lbl)
-
-        self.ccay_scan_thumb = QLabel("Chưa chụp")
-        self.ccay_scan_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.ccay_scan_thumb.setToolTip("Bấm vào đây để mở ảnh toàn màn hình có vẽ khung xanh vùng quét")
-        self.ccay_scan_thumb.mousePressEvent = lambda _ev: self._ccay_open_scan_check()
-        self.ccay_scan_thumb.setStyleSheet(
-            "background: #0b0e1c; border: 1px solid #22c55e; border-radius: 6px; padding: 2px 6px; color: #86efac;"
-        )
-        sr.addWidget(self.ccay_scan_thumb)
-
-        self.ccay_scan_info = QLabel("Bật F3 tự chụp")
-        self.ccay_scan_info.setObjectName("ValuePill")
-        sr.addWidget(self.ccay_scan_info)
-        sr.addStretch()
-
-        snap_test_btn = QPushButton("Chụp thử")
-        snap_test_btn.setObjectName("CyberSubBtn")
-        snap_test_btn.setToolTip("Chụp ngay 1 tấm để kiểm tra đang quét màn hình nào & chỗ nào")
-        snap_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        snap_test_btn.clicked.connect(self._ccay_snap_test)
-        self._scalable_action_btns.append((snap_test_btn, 26))
-        sr.addWidget(snap_test_btn)
-
-        open_chk_btn = QPushButton("Xem ảnh lớn")
-        open_chk_btn.setObjectName("CyberActionBtn")
-        open_chk_btn.setToolTip("Mở tấm ảnh toàn màn hình có vẽ khung xanh vùng quét [E]")
-        open_chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        open_chk_btn.clicked.connect(self._ccay_open_scan_check)
-        self._scalable_action_btns.append((open_chk_btn, 26))
-        sr.addWidget(open_chk_btn)
-        tc_lay.addLayout(sr)
-
-        # Hàng 3: Chụp mẫu E + Chọn vùng quét E (trên mọi màn hình) + Đặt lại
-        br = QHBoxLayout()
-        br.setSpacing(6)
-        cap_btn = QPushButton("Chụp mẫu E")
-        cap_btn.setObjectName("CyberActionBtn")
+        cap_btn = QPushButton("Đổi mẫu")
+        cap_btn.setObjectName("CyberSubBtn")
+        cap_btn.setToolTip("Chỉ cần bấm nếu server thay đổi giao diện chữ [E] CHẶT CÂY")
         cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cap_btn.clicked.connect(self._ccay_capture_template)
-        self._scalable_action_btns.append((cap_btn, 28))
-        br.addWidget(cap_btn, 1)
+        self._scalable_action_btns.append((cap_btn, 26))
+        tr.addWidget(cap_btn)
 
-        self.ccay_region_btn = QPushButton(self._ccay_region_btn_text())
-        self.ccay_region_btn.setObjectName("CyberSubBtn")
-        self.ccay_region_btn.setToolTip("Kéo chọn vùng quét [E] trực tiếp trên bất kỳ màn hình nào")
-        self.ccay_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.ccay_region_btn.clicked.connect(self._ccay_select_region)
-        self._scalable_action_btns.append((self.ccay_region_btn, 28))
-        br.addWidget(self.ccay_region_btn, 1)
+        test_drop_btn = QPushButton("Test Vứt Gỗ (F10)")
+        test_drop_btn.setObjectName("CyberActionBtn")
+        test_drop_btn.setToolTip("Kiểm tra tự mở túi Tab và kéo gỗ xuống ô trống ĐỒ DƯỚI ĐẤT")
+        test_drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        test_drop_btn.clicked.connect(self._ccay_test_drop)
+        self._scalable_action_btns.append((test_drop_btn, 26))
+        tr.addWidget(test_drop_btn)
+        tc_lay.addLayout(tr)
 
-        rst_reg = QPushButton("↺")
-        rst_reg.setObjectName("CyberSubBtn")
-        rst_reg.setFixedWidth(30)
-        rst_reg.setToolTip("Đặt lại vùng quét mặc định bên phải màn hình")
-        rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
-        rst_reg.clicked.connect(self._ccay_reset_region)
-        self._scalable_action_btns.append((rst_reg, 28))
-        br.addWidget(rst_reg)
-        tc_lay.addLayout(br)
-
+        # Hàng 2: Chọn Màn hình + Kéo chọn vùng quét E + Đặt lại
         mr = QHBoxLayout()
         mr.setSpacing(6)
-        mr.addWidget(QLabel("Màn hình:"))
-        self.ccay_mon_labels = ["Tự động (theo FiveM / Màn chính)"] + self.monitor_labels
+        mr.addWidget(QLabel("Màn:"))
+        self.ccay_mon_labels = ["Tự động (theo FiveM)"] + self.monitor_labels
         self.ccay_mon_combo = QComboBox()
         self.ccay_mon_combo.addItems(self.ccay_mon_labels)
         cur_idx = int(self.ccay_cfg.get("monitor_idx", 0) or 0)
@@ -1848,24 +1909,73 @@ class MapTurnHubWindow(QMainWindow):
         self.ccay_mon_combo.currentIndexChanged.connect(self._ccay_on_monitor_change)
         mr.addWidget(self.ccay_mon_combo, 1)
 
-        test_drop_btn = QPushButton("Test Vứt Gỗ (F10)")
-        test_drop_btn.setObjectName("CyberActionBtn")
-        test_drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        test_drop_btn.clicked.connect(self._ccay_test_drop)
-        self._scalable_action_btns.append((test_drop_btn, 28))
-        mr.addWidget(test_drop_btn)
+        self.ccay_region_btn = QPushButton(self._ccay_region_btn_text())
+        self.ccay_region_btn.setObjectName("CyberSubBtn")
+        self.ccay_region_btn.setToolTip("Kéo chọn vùng quét [E] trực tiếp trên bất kỳ màn hình nào")
+        self.ccay_region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ccay_region_btn.clicked.connect(self._ccay_select_region)
+        self._scalable_action_btns.append((self.ccay_region_btn, 26))
+        mr.addWidget(self.ccay_region_btn, 1)
+
+        rst_reg = QPushButton("↺")
+        rst_reg.setObjectName("CyberSubBtn")
+        rst_reg.setFixedWidth(28)
+        rst_reg.setToolTip("Đặt lại vùng quét mặc định bên phải màn hình")
+        rst_reg.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_reg.clicked.connect(self._ccay_reset_region)
+        self._scalable_action_btns.append((rst_reg, 26))
+        mr.addWidget(rst_reg)
         tc_lay.addLayout(mr)
+
+        # Hàng 3: Ảnh kiểm tra vùng quét thực tế (gọn gàng, không trùng nhãn)
+        sr = QHBoxLayout()
+        sr.setSpacing(6)
+        chk_lbl = QLabel("Ảnh quét:")
+        chk_lbl.setStyleSheet("font-weight: 700; color: #7dd3fc;")
+        sr.addWidget(chk_lbl)
+
+        self.ccay_scan_thumb = QLabel("Bật F3 tự chụp kiểm tra")
+        self.ccay_scan_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ccay_scan_thumb.setToolTip("Bấm vào đây để mở ảnh toàn màn hình có vẽ khung xanh vùng quét")
+        self.ccay_scan_thumb.mousePressEvent = lambda _ev: self._ccay_open_scan_check()
+        self.ccay_scan_thumb.setStyleSheet(
+            "background: #0b0e1c; border: 1px solid #22c55e; border-radius: 6px; padding: 1px 6px; color: #86efac;"
+        )
+        sr.addWidget(self.ccay_scan_thumb)
+
+        self.ccay_scan_info = QLabel("")
+        self.ccay_scan_info.setObjectName("ValuePill")
+        self.ccay_scan_info.hide()
+        sr.addWidget(self.ccay_scan_info)
+        sr.addStretch()
+
+        snap_test_btn = QPushButton("Chụp thử")
+        snap_test_btn.setObjectName("CyberSubBtn")
+        snap_test_btn.setToolTip("Chụp ngay 1 tấm để xem đang quét màn hình nào & độ khớp bao nhiêu")
+        snap_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        snap_test_btn.clicked.connect(self._ccay_snap_test)
+        self._scalable_action_btns.append((snap_test_btn, 25))
+        sr.addWidget(snap_test_btn)
+
+        open_chk_btn = QPushButton("Xem ảnh lớn")
+        open_chk_btn.setObjectName("CyberActionBtn")
+        open_chk_btn.setToolTip("Mở tấm ảnh toàn màn hình có vẽ khung xanh vùng quét [E]")
+        open_chk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_chk_btn.clicked.connect(self._ccay_open_scan_check)
+        self._scalable_action_btns.append((open_chk_btn, 25))
+        sr.addWidget(open_chk_btn)
+        tc_lay.addLayout(sr)
         lay.addWidget(tpl_card)
 
         # 2-column sliders
         sl_card = QFrame()
         sl_card.setObjectName("SubRowCard")
         sl_row = QHBoxLayout(sl_card)
-        sl_row.setContentsMargins(10, 7, 10, 8)
+        sl_row.setContentsMargins(10, 5, 10, 6)
         sl_row.setSpacing(14)
 
         col_l = QVBoxLayout()
-        col_l.setSpacing(4)
+        col_l.setSpacing(3)
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Ngưỡng nhận diện:"))
         r1.addStretch()
@@ -1882,7 +1992,7 @@ class MapTurnHubWindow(QMainWindow):
         sl_row.addLayout(col_l, 1)
 
         col_r = QVBoxLayout()
-        col_r.setSpacing(4)
+        col_r.setSpacing(3)
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Chờ giữa 2 lần E:"))
         r2.addStretch()
@@ -1899,35 +2009,293 @@ class MapTurnHubWindow(QMainWindow):
         sl_row.addLayout(col_r, 1)
         lay.addWidget(sl_card)
 
+        # Tùy chọn tự động (gọn 2 dòng chính, tự động co giãn theo độ phân giải cửa sổ FiveM)
         cb_card = QFrame()
         cb_card.setObjectName("SubRowCard")
         cb_lay = QVBoxLayout(cb_card)
-        cb_lay.setContentsMargins(10, 4, 10, 4)
-        cb_lay.setSpacing(2)
+        cb_lay.setContentsMargins(10, 3, 10, 4)
+        cb_lay.setSpacing(1)
 
-        self.ccay_once_cb = CyberCheckBox("Chỉ ấn E 1 lần mỗi khi hiện chữ")
+        self.ccay_once_cb = CyberCheckBox("Chỉ ấn E 1 lần mỗi khi hiện chữ (tự nhường phím khi Alt+Tab)")
         self.ccay_once_cb.setChecked(bool(self.ccay_cfg["once_per_appear"]))
         self.ccay_once_cb.toggled.connect(self._ccay_save_checks)
         self._scalable_checkboxes.append(self.ccay_once_cb)
         cb_lay.addWidget(self.ccay_once_cb)
 
-        self.ccay_autodrop_cb = CyberCheckBox("Tự kéo gỗ vào ô trống ĐỒ DƯỚI ĐẤT khi túi đầy")
+        self.ccay_autodrop_cb = CyberCheckBox("Tự mở túi kéo gỗ vào ô trống ĐỒ DƯỚI ĐẤT khi túi đầy")
         self.ccay_autodrop_cb.setChecked(bool(self.ccay_cfg.get("auto_drop_full", True)))
         self.ccay_autodrop_cb.toggled.connect(self._ccay_save_checks)
         self._scalable_checkboxes.append(self.ccay_autodrop_cb)
         cb_lay.addWidget(self.ccay_autodrop_cb)
-
-        self.ccay_multi_cb = CyberCheckBox("Quét đa tỷ lệ (nếu khác 1920x1080)")
-        self.ccay_multi_cb.setChecked(bool(self.ccay_cfg["multi_scale"]))
-        self.ccay_multi_cb.toggled.connect(self._ccay_save_checks)
-        self._scalable_checkboxes.append(self.ccay_multi_cb)
-        cb_lay.addWidget(self.ccay_multi_cb)
         lay.addWidget(cb_card)
         lay.addStretch()
 
         self.panel_indices["chat_cay"] = self.settings_stack.addWidget(self._wrap_scroll(inner))
 
-    # ================= TURN SWITCHING & F3 TOGGLE =================
+    # ---------- PANEL 7: RÃ XE MAX (AUTO LĂN CHUỘT) ----------
+    def _build_panel_ra_xe(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 1, 2, 1)
+        lay.setSpacing(6)
+
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl = QVBoxLayout(sl_card)
+        sl.setContentsMargins(10, 6, 10, 7)
+        sl.setSpacing(5)
+
+        # Thanh 1: Số nấc lăn mỗi nhịp
+        r1 = QHBoxLayout()
+        r1.setSpacing(6)
+        self.rx_bolt_ico = QLabel()
+        r1.addWidget(self.rx_bolt_ico)
+        r1.addWidget(QLabel("Số nấc lăn xuống mỗi nhịp (phím [ / ]):"))
+        r1.addStretch()
+        self.rx_notches_val = QLabel("15 nấc")
+        self.rx_notches_val.setObjectName("ValuePill")
+        r1.addWidget(self.rx_notches_val)
+        sl.addLayout(r1)
+
+        self.rx_notches_slider = QSlider(Qt.Orientation.Horizontal)
+        self.rx_notches_slider.setRange(1, 100)
+        self.rx_notches_slider.setValue(15)
+        self.rx_notches_slider.valueChanged.connect(self._rx_on_notches_change)
+        sl.addWidget(self.rx_notches_slider)
+
+        # Thanh 2: Thời gian ngưng giữa 2 nhịp lăn
+        r2 = QHBoxLayout()
+        r2.setSpacing(6)
+        r2.addWidget(QLabel("Thời gian ngưng giữa 2 lần lăn (phím - / =):"))
+        r2.addStretch()
+        self.rx_pause_val = QLabel("0.50s")
+        self.rx_pause_val.setObjectName("ValuePill")
+        r2.addWidget(self.rx_pause_val)
+
+        rst_rx = QPushButton("Mặc định")
+        rst_rx.setObjectName("CyberSubBtn")
+        rst_rx.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_rx.setToolTip("Đặt lại chuẩn gốc: 15 nấc / nghỉ 0.50s")
+        rst_rx.clicked.connect(self._rx_reset_defaults)
+        self._scalable_action_btns.append((rst_rx, 24))
+        r2.addWidget(rst_rx)
+        sl.addLayout(r2)
+
+        self.rx_pause_slider = QSlider(Qt.Orientation.Horizontal)
+        self.rx_pause_slider.setRange(1, 100)  # 1..100 * 0.05s = 0.05s..5.00s
+        self.rx_pause_slider.setValue(10)      # 10 * 0.05s = 0.50s
+        self.rx_pause_slider.valueChanged.connect(self._rx_on_pause_change)
+        sl.addWidget(self.rx_pause_slider)
+        lay.addWidget(sl_card)
+
+        info = QFrame()
+        info.setObjectName("InfoBox")
+        il = QHBoxLayout(info)
+        il.setContentsMargins(10, 7, 10, 7)
+        il.setSpacing(8)
+        self.rx_info_ico = QLabel()
+        il.addWidget(self.rx_info_ico, 0, Qt.AlignmentFlag.AlignTop)
+        self.rx_info_txt = QLabel(
+            "• Đặt con trỏ chuột vào điểm cần lăn trong game rồi bấm phím nóng để BẬT/TẮT.\n"
+            "• Phím [ / ] : Giảm / Tăng nhanh ±3 nấc mỗi lần lăn ngay khi đang trong game.\n"
+            "• Phím - / = : Giảm / Tăng nhanh ±0.05s thời gian ngưng giữa 2 nhịp lăn."
+        )
+        self.rx_info_txt.setWordWrap(True)
+        il.addWidget(self.rx_info_txt, 1)
+        lay.addWidget(info)
+        lay.addStretch()
+
+        self.panel_indices["ra_xe"] = self.settings_stack.addWidget(self._wrap_scroll(page))
+
+    # ================= TURN SWITCHING & HOTKEY TOGGLE =================
+    @property
+    def _hk_name(self) -> str:
+        return vk_to_name(self.toggle_vk, "F3")
+
+    @property
+    def _stop_hk_name(self) -> str:
+        return vk_to_name(self.stop_vk, "END")
+
+    def _refresh_hotkey_labels(self):
+        hk = self._hk_name
+        shk = self._stop_hk_name
+        self.setWindowTitle(f"Map Turn Hub - Phím {hk} Bật/Tắt")
+        self.tb_title.setText(f"Map Turn Hub - Phím {hk} Bật/Tắt")
+        self.f3_txt.setText(f"PHÍM NÓNG: {hk}")
+        self.hk_lbl.setText(f"{hk:<6s}: Bật / Tắt turn chọn\n{shk:<6s}: Dừng khẩn cấp")
+        self._refresh_run_state_ui()
+
+    def _open_hotkey_settings(self):
+        self.is_editing_hotkey = True
+        try:
+            dlg = CyberSettingsDialog(
+                self,
+                toggle_vk=self.toggle_vk,
+                stop_vk=self.stop_vk,
+                hud_enabled=self.mini_hud_enabled,
+                hud_pos=self.mini_hud_pos,
+            )
+            if dlg.exec():
+                vals = dlg.result_values()
+                self.toggle_vk = vals["toggle_vk"]
+                self.stop_vk = vals["stop_vk"]
+                self.mini_hud_enabled = vals["mini_hud_enabled"]
+                self.mini_hud_pos = vals["mini_hud_pos"]
+                self.hub_cfg["toggle_vk"] = self.toggle_vk
+                self.hub_cfg["stop_vk"] = self.stop_vk
+                self.hub_cfg["mini_hud_enabled"] = self.mini_hud_enabled
+                self.hub_cfg["mini_hud_pos"] = self.mini_hud_pos
+                save_hub_settings(self.hub_cfg)
+                self._refresh_hotkey_labels()
+                self._sync_mini_hud(force_vp=True)
+                self._append_log(
+                    f"[HUB] Đã lưu cài đặt: Bật/Tắt=[{self._hk_name}], Dừng=[{self._stop_hk_name}], "
+                    f"Mini HUD={'BẬT' if self.mini_hud_enabled else 'TẮT'}"
+                )
+        finally:
+            self.is_editing_hotkey = False
+
+    def _sync_mini_hud(
+        self,
+        status_text: str | None = None,
+        status_color: str = "#4ade80",
+        force_vp: bool = False,
+    ):
+        if self.app_closing.is_set() or not self.mini_hud_enabled or self.is_snipping:
+            if self.mini_hud.isVisible():
+                self.mini_hud.hide()
+            return
+
+        now = time.perf_counter()
+        if force_vp or self._cached_hud_vp is None or (now - self._last_hud_vp_check >= 1.2):
+            self._last_hud_vp_check = now
+            try:
+                self._cached_hud_vp = resolve_fivem_viewport()
+            except Exception:
+                self._cached_hud_vp = None
+
+        meta = self._get_meta(self.selected_turn_id)
+        is_run = self.active_running_turn_id == self.selected_turn_id
+        st = status_text if status_text is not None else ("Đang chạy..." if is_run else "Sẵn sàng")
+        self.mini_hud.update_hud(
+            turn_name=meta["nav_label"],
+            status_text=st,
+            hotkey_name=self._hk_name,
+            running=is_run,
+            status_color=status_color,
+            vp=self._cached_hud_vp,
+            pos_mode=self.mini_hud_pos,
+        )
+
+    def _restore_saved_turn_params(self):
+        tp = self.hub_cfg.get("turn_params", {})
+        if not isinstance(tp, dict):
+            return
+
+        # Audition
+        aud = tp.get("audition", {})
+        if isinstance(aud, dict):
+            if "space_lead_px" in aud:
+                lead = max(-6.0, min(20.0, float(aud["space_lead_px"])))
+                self.aud_lead_slider.blockSignals(True)
+                self.aud_lead_slider.setValue(int(round(lead * 10)))
+                self.aud_lead_slider.blockSignals(False)
+                self.workers["audition"].space_lead_px = lead
+                self.aud_lead_val.setText(f"{lead:+.1f} px")
+            if "limit_12key_50pct" in aud:
+                lim = bool(aud["limit_12key_50pct"])
+                self.aud_limit12_cb.blockSignals(True)
+                self.aud_limit12_cb.setChecked(lim)
+                self.aud_limit12_cb.blockSignals(False)
+                self.workers["audition"].limit_12key_50pct = lim
+
+        # Câu Cá
+        cc = tp.get("cau_ca", {})
+        if isinstance(cc, dict):
+            w_cc: CauCaTurnWorker = self.workers["cau_ca"]
+            if "confirm_x" in cc and "confirm_y" in cc:
+                w_cc.confirm_x = int(cc["confirm_x"])
+                w_cc.confirm_y = int(cc["confirm_y"])
+                w_cc.custom_confirm = bool(cc.get("custom_confirm", False))
+                self.cc_cx_edit.setText(str(w_cc.confirm_x))
+                self.cc_cy_edit.setText(str(w_cc.confirm_y))
+            if cc.get("custom_roi") and all(k in cc for k in ("roi_left", "roi_top", "roi_right", "roi_bottom")):
+                w_cc.roi_left = int(cc["roi_left"])
+                w_cc.roi_top = int(cc["roi_top"])
+                w_cc.roi_right = int(cc["roi_right"])
+                w_cc.roi_bottom = int(cc["roi_bottom"])
+                w_cc.custom_roi = True
+                self.cc_roi_lbl.setText(
+                    f"Vùng hồ riêng: ({w_cc.roi_left}, {w_cc.roi_top}) → ({w_cc.roi_right}, {w_cc.roi_bottom})"
+                )
+            if "wait_between_cycles" in cc:
+                wt = max(0.5, min(10.0, float(cc["wait_between_cycles"])))
+                w_cc.wait_between_cycles = wt
+                self.cc_wait_slider.blockSignals(True)
+                self.cc_wait_slider.setValue(int(round(wt * 10)))
+                self.cc_wait_slider.blockSignals(False)
+                self.cc_wait_val.setText(f"{wt:.1f}s")
+
+        # Mở Rác
+        mr = tp.get("mo_rac", {})
+        if isinstance(mr, dict) and "interval_seconds" in mr:
+            iv = max(1.0, min(15.0, float(mr["interval_seconds"])))
+            self.workers["mo_rac"].interval_seconds = iv
+            self.mr_interval_slider.blockSignals(True)
+            self.mr_interval_slider.setValue(int(round(iv * 10)))
+            self.mr_interval_slider.blockSignals(False)
+            self.mr_interval_val.setText(f"{iv:.1f}s")
+
+        # Rã Xe Max
+        rx = tp.get("ra_xe", {})
+        if isinstance(rx, dict):
+            w_rx: RaXeTurnWorker = self.workers["ra_xe"]
+            if "notches_per_roll" in rx:
+                nt = max(1, min(100, int(rx["notches_per_roll"])))
+                w_rx.notches_per_roll = nt
+                self.rx_notches_slider.blockSignals(True)
+                self.rx_notches_slider.setValue(nt)
+                self.rx_notches_slider.blockSignals(False)
+                self.rx_notches_val.setText(f"{nt} nấc")
+            if "pause_between_rolls" in rx:
+                ps = max(0.05, min(5.00, float(rx["pause_between_rolls"])))
+                w_rx.pause_between_rolls = ps
+                self.rx_pause_slider.blockSignals(True)
+                self.rx_pause_slider.setValue(int(round(ps / 0.05)))
+                self.rx_pause_slider.blockSignals(False)
+                self.rx_pause_val.setText(f"{ps:.2f}s")
+
+    def _save_turn_params(self):
+        w_aud: AuditionTurnWorker = self.workers["audition"]
+        w_cc: CauCaTurnWorker = self.workers["cau_ca"]
+        w_mr: MoRacTurnWorker = self.workers["mo_rac"]
+        w_rx: RaXeTurnWorker = self.workers["ra_xe"]
+        self.hub_cfg["turn_params"] = {
+            "audition": {
+                "space_lead_px": w_aud.space_lead_px,
+                "limit_12key_50pct": w_aud.limit_12key_50pct,
+            },
+            "cau_ca": {
+                "confirm_x": w_cc.confirm_x,
+                "confirm_y": w_cc.confirm_y,
+                "custom_confirm": w_cc.custom_confirm,
+                "roi_left": w_cc.roi_left,
+                "roi_top": w_cc.roi_top,
+                "roi_right": w_cc.roi_right,
+                "roi_bottom": w_cc.roi_bottom,
+                "custom_roi": w_cc.custom_roi,
+                "wait_between_cycles": w_cc.wait_between_cycles,
+            },
+            "mo_rac": {
+                "interval_seconds": w_mr.interval_seconds,
+            },
+            "ra_xe": {
+                "notches_per_roll": w_rx.notches_per_roll,
+                "pause_between_rolls": w_rx.pause_between_rolls,
+            },
+        }
+        save_hub_settings(self.hub_cfg)
+
     def _get_meta(self, turn_id: str) -> dict:
         return next(m for m in TURN_META if m["id"] == turn_id)
 
@@ -1949,10 +2317,12 @@ class MapTurnHubWindow(QMainWindow):
 
         self._refresh_run_state_ui()
         if not initial:
-            self._append_log(f"[HUB] Đã chọn: {meta['plain_title']} -> Nhấn F3 để BẬT/TẮT.")
+            self.hub_cfg["selected_turn_id"] = turn_id
+            save_hub_settings(self.hub_cfg)
+            self._append_log(f"[HUB] Đã chọn: {meta['plain_title']} -> Nhấn {self._hk_name} để BẬT/TẮT.")
 
     def toggle_current_turn(self):
-        if self.is_snipping:
+        if self.is_snipping or self.is_editing_hotkey:
             return
         if self.active_running_turn_id == self.selected_turn_id:
             self._stop_active_turn()
@@ -1978,7 +2348,7 @@ class MapTurnHubWindow(QMainWindow):
 
         self.active_running_turn_id = tid
         self._ui_timer.setInterval(50)
-        self._append_log(f"[+] ĐÃ BẬT {meta['plain_title']} (F3 để dừng)")
+        self._append_log(f"[+] ĐÃ BẬT {meta['plain_title']} ({self._hk_name} để dừng)")
         self._refresh_run_state_ui()
 
     def _stop_active_turn(self, silent: bool = False):
@@ -1990,7 +2360,7 @@ class MapTurnHubWindow(QMainWindow):
         self.active_running_turn_id = None
         self._ui_timer.setInterval(100)
         if not silent:
-            self._append_log(f"[-] ĐÃ DỪNG {meta['plain_title']} (Nhấn F3 để chạy lại)")
+            self._append_log(f"[-] ĐÃ DỪNG {meta['plain_title']} (Nhấn {self._hk_name} để chạy lại)")
         self._refresh_run_state_ui()
 
     def _refresh_run_state_ui(self):
@@ -1999,38 +2369,45 @@ class MapTurnHubWindow(QMainWindow):
         meta = self._get_meta(tid)
         is_running = self.active_running_turn_id == tid
         ico_sz = _px(19, s, 14)
-        st_fs = _px(12.8, s, 10)
+        hk = self._hk_name
 
         for nav_id, btn in self.nav_buttons.items():
             btn.set_state(selected=(nav_id == tid), running=(nav_id == self.active_running_turn_id))
 
         self.hero_btn.set_running(is_running)
         if is_running:
-            self.hero_btn.setText(f"DỪNG {meta['plain_title']}  (F3)")
+            self.hero_btn.setText(f"DỪNG {meta['plain_title']}  ({hk})")
             self.status_icon.setPixmap(make_ui_pixmap("target", "#4ade80", ico_sz))
             self._set_status_if_changed(f"Đang chạy {meta['plain_title']}...", "#4ade80", "Đang hoạt động")
+            self._sync_mini_hud("Đang chạy...", "#4ade80")
         else:
-            self.hero_btn.setText(f"BẬT {meta['plain_title']}  (F3)")
+            self.hero_btn.setText(f"BẬT {meta['plain_title']}  ({hk})")
             self.status_icon.setPixmap(make_ui_pixmap("target", "#38bdf8", ico_sz))
-            self._set_status_if_changed("Đang dừng (Nhấn F3 để chạy)", "#eef2ff", "Sẵn sàng")
+            self._set_status_if_changed(f"Đang dừng (Nhấn {hk} để chạy)", "#eef2ff", "Sẵn sàng")
+            self._sync_mini_hud("Sẵn sàng", "#94a3b8")
 
     # ================= GLOBAL HOTKEY THREAD =================
     def _hotkey_loop(self):
-        prev_f3 = prev_f4 = prev_f9 = prev_f10 = prev_l = prev_r = prev_end = False
+        prev_toggle = prev_f4 = prev_f9 = prev_f10 = prev_l = prev_r = prev_minus = prev_plus = prev_stop = False
 
         while not self.app_closing.is_set():
-            d3 = bool(user32.GetAsyncKeyState(VK_F3) & 0x8000)
-            if d3 and not prev_f3:
-                self.ui_queue.put(("hotkey_f3",))
-            prev_f3 = d3
+            if self.is_editing_hotkey:
+                prev_toggle = prev_stop = True
+                time.sleep(0.04)
+                continue
 
-            d_end = bool(user32.GetAsyncKeyState(VK_END) & 0x8000)
-            if d_end and not prev_end:
+            d_tog = bool(user32.GetAsyncKeyState(self.toggle_vk) & 0x8000)
+            if d_tog and not prev_toggle:
+                self.ui_queue.put(("hotkey_f3",))
+            prev_toggle = d_tog
+
+            d_stp = bool(user32.GetAsyncKeyState(self.stop_vk) & 0x8000)
+            if d_stp and not prev_stop:
                 self.ui_queue.put(("hotkey_end",))
-            prev_end = d_end
+            prev_stop = d_stp
 
             if self.selected_turn_id == "audition":
-                prev_f10 = False
+                prev_f10 = prev_minus = prev_plus = False
                 d4 = bool(user32.GetAsyncKeyState(VK_F4) & 0x8000)
                 if d4 and not prev_f4:
                     self.ui_queue.put(("aud_f4",))
@@ -2051,19 +2428,40 @@ class MapTurnHubWindow(QMainWindow):
                     self.ui_queue.put(("aud_f9",))
                 prev_f9 = d9
             elif self.selected_turn_id == "dam_boc":
-                prev_f4 = prev_f10 = prev_l = prev_r = False
+                prev_f4 = prev_f10 = prev_l = prev_r = prev_minus = prev_plus = False
                 d9 = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
                 if d9 and not prev_f9:
                     self.ui_queue.put(("damboc_f9",))
                 prev_f9 = d9
             elif self.selected_turn_id == "chat_cay":
-                prev_f4 = prev_f9 = prev_l = prev_r = False
+                prev_f4 = prev_f9 = prev_l = prev_r = prev_minus = prev_plus = False
                 d10 = bool(user32.GetAsyncKeyState(VK_F10) & 0x8000)
                 if d10 and not prev_f10:
                     self.ui_queue.put(("ccay_f10",))
                 prev_f10 = d10
+            elif self.selected_turn_id == "ra_xe":
+                prev_f4 = prev_f9 = prev_f10 = False
+                dl = bool(user32.GetAsyncKeyState(VK_OEM_4) & 0x8000)
+                if dl and not prev_l and self.toggle_vk != VK_OEM_4:
+                    self.ui_queue.put(("rx_notches_delta", -3))
+                prev_l = dl
+
+                dr = bool(user32.GetAsyncKeyState(VK_OEM_6) & 0x8000)
+                if dr and not prev_r and self.toggle_vk != VK_OEM_6:
+                    self.ui_queue.put(("rx_notches_delta", +3))
+                prev_r = dr
+
+                dm = bool(user32.GetAsyncKeyState(0xBD) & 0x8000)  # VK_OEM_MINUS '-'
+                if dm and not prev_minus and self.toggle_vk != 0xBD:
+                    self.ui_queue.put(("rx_pause_delta", -1))
+                prev_minus = dm
+
+                dp = bool(user32.GetAsyncKeyState(0xBB) & 0x8000)  # VK_OEM_PLUS '='
+                if dp and not prev_plus and self.toggle_vk != 0xBB:
+                    self.ui_queue.put(("rx_pause_delta", +1))
+                prev_plus = dp
             else:
-                prev_f4 = prev_f9 = prev_f10 = prev_l = prev_r = False
+                prev_f4 = prev_f9 = prev_f10 = prev_l = prev_r = prev_minus = prev_plus = False
 
             time.sleep(0.025)
 
@@ -2122,6 +2520,19 @@ class MapTurnHubWindow(QMainWindow):
                 self._damboc_debug_capture()
             elif kind == "ccay_f10":
                 self._ccay_test_drop()
+            elif kind == "rx_notches_delta":
+                delta_n = item[1]
+                new_n = max(1, min(100, self.rx_notches_slider.value() + delta_n))
+                self.rx_notches_slider.setValue(new_n)
+                self._append_log(f"[Rã Xe] Số nấc mỗi lần lăn: {new_n} nấc")
+            elif kind == "rx_pause_delta":
+                delta_steps = item[1]
+                new_step = max(1, min(100, self.rx_pause_slider.value() + delta_steps))
+                self.rx_pause_slider.setValue(new_step)
+                self._append_log(f"[Rã Xe] Thời gian ngưng giữa 2 lần lăn: {new_step * 0.05:.2f}s")
+            elif kind == "vsb_scan_preview":
+                _, roi_bgr, info_txt = item
+                self._vsb_update_scan_thumb(roi_bgr, info_txt)
             elif kind == "ccay_scan_preview":
                 _, roi_bgr, info_txt = item
                 self._ccay_update_scan_thumb(roi_bgr, info_txt)
@@ -2147,6 +2558,7 @@ class MapTurnHubWindow(QMainWindow):
             tid, text, color, detail = pending_st
             if tid == self.selected_turn_id and self.active_running_turn_id == tid:
                 self._set_status_if_changed(text, color, detail)
+                self._sync_mini_hud(text, color)
 
         if pending_pr is not None:
             tid, frac, remain = pending_pr
@@ -2188,6 +2600,8 @@ class MapTurnHubWindow(QMainWindow):
             ("AUTO MỞ RÁC (AUTO E)", '<span style="color:#fbbf24; font-weight:700;">AUTO MỞ RÁC (AUTO E)</span>'),
             ("AUTO CHẶT CÂY [E]", '<span style="color:#34d399; font-weight:700;">AUTO CHẶT CÂY [E]</span>'),
             ("[Chặt Cây]", '<span style="color:#34d399; font-weight:700;">[Chặt Cây]</span>'),
+            ("AUTO RÃ XE MAX", '<span style="color:#38bdf8; font-weight:700;">AUTO RÃ XE MAX</span>'),
+            ("[Rã Xe]", '<span style="color:#38bdf8; font-weight:700;">[Rã Xe]</span>'),
         ]
         for old, new in replacements:
             safe = safe.replace(html.escape(old), new)
@@ -2221,10 +2635,12 @@ class MapTurnHubWindow(QMainWindow):
         w: AuditionTurnWorker = self.workers["audition"]
         w.space_lead_px = lead
         self.aud_lead_val.setText(f"{lead:+.1f} px")
+        self._save_turn_params()
 
     def _on_aud_limit12_toggle(self, enabled: bool):
         w: AuditionTurnWorker = self.workers["audition"]
         w.limit_12key_50pct = enabled
+        self._save_turn_params()
         mode_txt = "BẬT (50% thắng ở >= 12 phím)" if enabled else "TẮT (Thắng 100% mọi cấp)"
         self._append_log(f"[Audition] Chế độ giới hạn 12 phím: {mode_txt}")
 
@@ -2237,23 +2653,69 @@ class MapTurnHubWindow(QMainWindow):
 
     # --- Vắt Sữa Bò ---
     def _vsb_current_monitor(self) -> dict:
-        idx = self.vsb_cfg.get("monitor_index", 1)
-        for m_idx, m, _pri in self.monitors:
-            if m_idx == idx:
-                return m
-        return self.monitors[0][1]
+        with create_mss() as sct:
+            return dict(get_game_monitor(sct, self.vsb_cfg))
 
     def _vsb_region_btn_text(self) -> str:
         r = self.vsb_cfg.get("region")
-        return f"Vùng E: {r['width']}x{r['height']}" if r else "Chọn vùng E"
+        if r:
+            m_idx = int(self.vsb_cfg.get("monitor_index", 0) or 0)
+            m_tag = f" Màn {m_idx}" if m_idx > 0 else ""
+            return f"Vùng E: {r['width']}x{r['height']}{m_tag}"
+        return "Chọn vùng E (Mặc định phải)"
 
     def _vsb_mg_btn_text(self) -> str:
         r = self.vsb_cfg.get("minigame_region")
-        return f"Minigame: {r['width']}x{r['height']}" if r else "Minigame: Tự động"
+        return f"Vòng MG: {r['width']}x{r['height']}" if r else "Vòng MG: Tự động"
+
+    def _vsb_update_scan_thumb(self, roi_bgr: np.ndarray, info_txt: str = ""):
+        if roi_bgr is None or roi_bgr.size == 0:
+            return
+        self._vsb_last_scan_bgr = roi_bgr
+        self._vsb_last_scan_info = info_txt
+        rgb = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2RGB)
+        h, width, ch = rgb.shape
+        qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
+        pm = QPixmap.fromImage(qimg).scaled(
+            _px(96, self.ui_scale, 58),
+            _px(24, self.ui_scale, 16),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.vsb_scan_thumb.setText("")
+        self.vsb_scan_thumb.setPixmap(pm)
+        if info_txt:
+            self.vsb_scan_info.setText(info_txt)
+            self.vsb_scan_info.show()
+            self.vsb_scan_thumb.setToolTip(f"{info_txt} — Bấm để mở ảnh toàn màn hình!")
+
+    def _vsb_snap_test(self):
+        w: VatSuaBoTurnWorker = self.workers["vat_sua_bo"]
+        threading.Thread(target=w.capture_scan_preview, daemon=True).start()
+
+    def _vsb_open_scan_check(self):
+        if VSB_SCAN_CHECK_PATH.exists():
+            try:
+                os.startfile(str(VSB_SCAN_CHECK_PATH))
+            except Exception as exc:
+                self._append_log(f"[!] Không mở được ảnh kiểm tra: {exc}")
+        else:
+            self._append_log("[Vắt Sữa Bò] Chưa có ảnh kiểm tra -> đang chụp ngay cho bạn...")
+            w: VatSuaBoTurnWorker = self.workers["vat_sua_bo"]
+
+            def _snap_and_open():
+                if w.capture_scan_preview() is not None and VSB_SCAN_CHECK_PATH.exists():
+                    try:
+                        os.startfile(str(VSB_SCAN_CHECK_PATH))
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_snap_and_open, daemon=True).start()
 
     def _load_vsb_template_preview(self):
         w: VatSuaBoTurnWorker = self.workers["vat_sua_bo"]
         bgr = w.reload_template()
+        self.vsb_tpl_status.setText(w.templates_summary())
         if bgr is None:
             self.vsb_tpl_preview.setPixmap(QPixmap())
             self.vsb_tpl_preview.setText("Chưa có template.png")
@@ -2262,79 +2724,95 @@ class MapTurnHubWindow(QMainWindow):
         h, width, ch = rgb.shape
         qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
         pm = QPixmap.fromImage(qimg).scaled(
-            _px(170, self.ui_scale, 95),
-            _px(32, self.ui_scale, 20),
+            _px(116, self.ui_scale, 70),
+            _px(24, self.ui_scale, 16),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
         self.vsb_tpl_preview.setText("")
         self.vsb_tpl_preview.setPixmap(pm)
 
+    def _vsb_sync_monitor_combo(self, mon_idx: int):
+        if 0 <= mon_idx < self.vsb_mon_combo.count():
+            self.vsb_mon_combo.blockSignals(True)
+            self.vsb_mon_combo.setCurrentIndex(mon_idx)
+            self.vsb_mon_combo.blockSignals(False)
+
     def _open_snipper(self, title: str, on_done):
-        self.is_snipping = True
-        self.hide()
-        mon = self._vsb_current_monitor()
-
-        def _finish(region):
-            self.is_snipping = False
-            self._active_snipper = None
-            on_done(region)
-            self.show()
-            self.raise_()
-
-        def _cancel():
-            self.is_snipping = False
-            self._active_snipper = None
-            self.show()
-            self.raise_()
-
-        QTimer.singleShot(
-            140, lambda: setattr(self, "_active_snipper", ScreenSnipper(title, mon, _finish, _cancel))
-        )
+        """Dùng cho Câu Cá (kéo chọn trên mọi màn hình, trả về region)."""
+        self._open_snipper_all_monitors(title, lambda region, _mon_idx: on_done(region))
 
     def _vsb_capture_template(self):
-        def _done(region):
+        def _done(region, mon_idx: int):
             with create_mss() as sct:
                 shot = sct.grab(region)
                 img = np.array(shot)[:, :, :3]
                 cv2.imwrite(str(TEMPLATE_PATH), img)
+            self.vsb_cfg["monitor_index"] = mon_idx
+            save_config(self.vsb_cfg)
+            self._vsb_sync_monitor_combo(mon_idx)
             self._load_vsb_template_preview()
-            self._append_log("[Vắt Sữa Bò] Đã cập nhật mẫu template.png mới.")
+            self._append_log(f"[Vắt Sữa Bò] Đã cập nhật mẫu template.png từ Màn {mon_idx}.")
+            self._vsb_snap_test()
 
-        self._open_snipper("Kéo chọn đúng chữ [E] VẮT SỮA BÒ", _done)
+        self._open_snipper_all_monitors("Kéo chọn sát chữ [E] VẮT SỮA BÒ", _done)
 
     def _vsb_select_region(self):
-        def _done(region):
+        def _done(region, mon_idx: int):
+            self.vsb_cfg["monitor_index"] = mon_idx
             self.vsb_cfg["region"] = region
             save_config(self.vsb_cfg)
+            self._vsb_sync_monitor_combo(mon_idx)
             self.vsb_region_btn.setText(self._vsb_region_btn_text())
-            self._append_log(f"[Vắt Sữa Bò] Đã đặt vùng quét E: {region}")
+            self._append_log(
+                f"[Vắt Sữa Bò] Đã đặt vùng quét E trên Màn {mon_idx}: "
+                f"{region['width']}x{region['height']} tại ({region['left']}, {region['top']})"
+            )
+            self._vsb_snap_test()
 
-        self._open_snipper("Chọn vùng màn hình quét [E]", _done)
+        self._open_snipper_all_monitors("Chọn vùng chứa chữ [E] VẮT SỮA BÒ", _done)
 
     def _vsb_reset_region(self):
         self.vsb_cfg["region"] = None
         save_config(self.vsb_cfg)
         self.vsb_region_btn.setText(self._vsb_region_btn_text())
+        self._append_log("[Vắt Sữa Bò] Đã đặt lại vùng quét E về mặc định bên phải màn hình.")
+        self._vsb_snap_test()
 
     def _vsb_select_mg_region(self):
-        def _done(region):
+        def _done(region, mon_idx: int):
+            self.vsb_cfg["monitor_index"] = mon_idx
             self.vsb_cfg["minigame_region"] = region
             save_config(self.vsb_cfg)
+            self._vsb_sync_monitor_combo(mon_idx)
             self.vsb_mg_btn.setText(self._vsb_mg_btn_text())
-            self._append_log(f"[Vắt Sữa Bò] Đã đặt vùng Minigame: {region}")
+            self._append_log(
+                f"[Vắt Sữa Bò] Đã đặt vùng Minigame trên Màn {mon_idx}: "
+                f"{region['width']}x{region['height']} tại ({region['left']}, {region['top']})"
+            )
+            self._vsb_snap_test()
 
-        self._open_snipper("Chọn vùng chứa vòng tròn Minigame", _done)
+        self._open_snipper_all_monitors("Chọn vùng chứa vòng tròn Minigame Vắt Sữa Bò", _done)
 
     def _vsb_reset_mg_region(self):
         self.vsb_cfg["minigame_region"] = None
         save_config(self.vsb_cfg)
         self.vsb_mg_btn.setText(self._vsb_mg_btn_text())
+        self._append_log("[Vắt Sữa Bò] Đã đặt lại vùng Minigame về Tự động.")
+        self._vsb_snap_test()
 
     def _vsb_on_monitor_change(self, pos: int):
-        if 0 <= pos < len(self.monitors):
-            self.vsb_cfg["monitor_index"] = self.monitors[pos][0]
-            save_config(self.vsb_cfg)
+        self.vsb_cfg["monitor_index"] = max(0, int(pos))
+        self.vsb_cfg["region"] = None
+        self.vsb_cfg["minigame_region"] = None
+        save_config(self.vsb_cfg)
+        self.vsb_region_btn.setText(self._vsb_region_btn_text())
+        self.vsb_mg_btn.setText(self._vsb_mg_btn_text())
+        mon = self._vsb_current_monitor()
+        self._append_log(
+            f"[Vắt Sữa Bò] Đổi sang {self.vsb_mon_labels[pos]} ({mon['width']}x{mon['height']} tại x={mon['left']})"
+        )
+        self._vsb_snap_test()
 
     def _vsb_on_thresh(self, val: int):
         self.vsb_cfg["threshold"] = round(val / 100.0, 2)
@@ -2349,7 +2827,6 @@ class MapTurnHubWindow(QMainWindow):
     def _vsb_save_checks(self):
         self.vsb_cfg["auto_minigame"] = self.vsb_auto_mg_cb.isChecked()
         self.vsb_cfg["once_per_appear"] = self.vsb_once_cb.isChecked()
-        self.vsb_cfg["multi_scale"] = self.vsb_multi_cb.isChecked()
         save_config(self.vsb_cfg)
 
     # --- Câu Cá ---
@@ -2358,20 +2835,26 @@ class MapTurnHubWindow(QMainWindow):
         try:
             w.confirm_x = int(self.cc_cx_edit.text().strip())
             w.confirm_y = int(self.cc_cy_edit.text().strip())
-            self._append_log(f"[Câu Cá] Đã cập nhật nút Confirm: ({w.confirm_x}, {w.confirm_y})")
+            w.custom_confirm = (w.confirm_x, w.confirm_y) != (w.BASE_CONFIRM_X, w.BASE_CONFIRM_Y)
+            self._save_turn_params()
+            mode = "cố định thủ công" if w.custom_confirm else "Auto-Scale theo cửa sổ FiveM"
+            self._append_log(f"[Câu Cá] Đã cập nhật nút Confirm: ({w.confirm_x}, {w.confirm_y}) [{mode}]")
         except ValueError:
             self._append_log("[LỖI] Tọa độ X/Y không hợp lệ, vui lòng nhập số nguyên!")
 
     def _cc_reset_defaults(self):
         w: CauCaTurnWorker = self.workers["cau_ca"]
-        w.confirm_x, w.confirm_y = 1090, 645
-        w.roi_left, w.roi_top, w.roi_right, w.roi_bottom = 1186, 396, 1500, 689
+        w.confirm_x, w.confirm_y = w.BASE_CONFIRM_X, w.BASE_CONFIRM_Y
+        w.custom_confirm = False
+        w.roi_left, w.roi_top, w.roi_right, w.roi_bottom = w.BASE_ROI
+        w.custom_roi = False
         w.wait_between_cycles = 3.0
-        self.cc_cx_edit.setText("1090")
-        self.cc_cy_edit.setText("645")
+        self.cc_cx_edit.setText(str(w.BASE_CONFIRM_X))
+        self.cc_cy_edit.setText(str(w.BASE_CONFIRM_Y))
         self.cc_wait_slider.setValue(30)
-        self.cc_roi_lbl.setText("Vùng hồ (ROI): (1186, 396) → (1500, 689)")
-        self._append_log("[Câu Cá] Đã đặt lại tọa độ mặc định V3.")
+        self.cc_roi_lbl.setText("Vùng hồ: Tự động co giãn theo cửa sổ FiveM (gốc 1080p)")
+        self._save_turn_params()
+        self._append_log("[Câu Cá] Đã đặt lại chế độ Auto-Scale tự động theo cửa sổ FiveM.")
 
     def _cc_select_roi(self):
         w: CauCaTurnWorker = self.workers["cau_ca"]
@@ -2381,11 +2864,13 @@ class MapTurnHubWindow(QMainWindow):
             w.roi_top = region["top"]
             w.roi_right = region["left"] + region["width"]
             w.roi_bottom = region["top"] + region["height"]
+            w.custom_roi = True
             self.cc_roi_lbl.setText(
-                f"Vùng hồ (ROI): ({w.roi_left}, {w.roi_top}) → ({w.roi_right}, {w.roi_bottom})"
+                f"Vùng hồ riêng: ({w.roi_left}, {w.roi_top}) → ({w.roi_right}, {w.roi_bottom})"
             )
+            self._save_turn_params()
             self._append_log(
-                f"[Câu Cá] Đã cập nhật vùng hồ nước: ({w.roi_left}, {w.roi_top}) -> ({w.roi_right}, {w.roi_bottom})"
+                f"[Câu Cá] Đã đặt vùng hồ riêng: ({w.roi_left}, {w.roi_top}) -> ({w.roi_right}, {w.roi_bottom})"
             )
 
         self._open_snipper("Kéo chọn vùng hồ nước minigame Câu Cá", _done)
@@ -2394,6 +2879,7 @@ class MapTurnHubWindow(QMainWindow):
         w: CauCaTurnWorker = self.workers["cau_ca"]
         w.wait_between_cycles = round(val / 10.0, 1)
         self.cc_wait_val.setText(f"{w.wait_between_cycles:.1f}s")
+        self._save_turn_params()
 
     # --- Đấm Bốc ---
     def _damboc_debug_capture(self):
@@ -2401,13 +2887,14 @@ class MapTurnHubWindow(QMainWindow):
         if self.active_running_turn_id == "dam_boc":
             w.request_debug_capture()
         else:
-            self._append_log("[Đấm Bốc] Hãy bật Đấm Bốc (F3) trước khi chụp ảnh Debug.")
+            self._append_log(f"[Đấm Bốc] Hãy bật Đấm Bốc ({self._hk_name}) trước khi chụp ảnh Debug.")
 
     # --- Mở Rác ---
     def _mr_on_interval_change(self, val: int):
         w: MoRacTurnWorker = self.workers["mo_rac"]
         w.interval_seconds = round(val / 10.0, 1)
         self.mr_interval_val.setText(f"{w.interval_seconds:.1f}s")
+        self._save_turn_params()
 
     # --- Chặt Cây ---
     def _ccay_current_monitor(self) -> dict:
@@ -2420,7 +2907,7 @@ class MapTurnHubWindow(QMainWindow):
             m_idx = int(self.ccay_cfg.get("monitor_idx", 0) or 0)
             m_tag = f" Màn {m_idx}" if m_idx > 0 else ""
             return f"Vùng E: {r['width']}x{r['height']}{m_tag}"
-        return "Chọn vùng quét E (Mặc định phải)"
+        return "Chọn vùng E (Mặc định phải)"
 
     def _ccay_update_scan_thumb(self, roi_bgr: np.ndarray, info_txt: str = ""):
         if roi_bgr is None or roi_bgr.size == 0:
@@ -2431,8 +2918,8 @@ class MapTurnHubWindow(QMainWindow):
         h, width, ch = rgb.shape
         qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
         pm = QPixmap.fromImage(qimg).scaled(
-            _px(108, self.ui_scale, 64),
-            _px(28, self.ui_scale, 18),
+            _px(96, self.ui_scale, 58),
+            _px(24, self.ui_scale, 16),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
@@ -2440,6 +2927,7 @@ class MapTurnHubWindow(QMainWindow):
         self.ccay_scan_thumb.setPixmap(pm)
         if info_txt:
             self.ccay_scan_info.setText(info_txt)
+            self.ccay_scan_info.show()
             self.ccay_scan_thumb.setToolTip(f"{info_txt} — Bấm để mở ảnh toàn màn hình!")
 
     def _ccay_snap_test(self):
@@ -2477,8 +2965,8 @@ class MapTurnHubWindow(QMainWindow):
         h, width, ch = rgb.shape
         qimg = QImage(rgb.data, width, h, ch * width, QImage.Format.Format_RGB888).copy()
         pm = QPixmap.fromImage(qimg).scaled(
-            _px(155, self.ui_scale, 90),
-            _px(30, self.ui_scale, 18),
+            _px(124, self.ui_scale, 76),
+            _px(24, self.ui_scale, 16),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
@@ -2605,7 +3093,6 @@ class MapTurnHubWindow(QMainWindow):
     def _ccay_save_checks(self):
         self.ccay_cfg["once_per_appear"] = self.ccay_once_cb.isChecked()
         self.ccay_cfg["auto_drop_full"] = self.ccay_autodrop_cb.isChecked()
-        self.ccay_cfg["multi_scale"] = self.ccay_multi_cb.isChecked()
         save_chat_cay_config(self.ccay_cfg)
 
     def _ccay_test_drop(self):
@@ -2613,11 +3100,33 @@ class MapTurnHubWindow(QMainWindow):
         self._append_log("[Chặt Cây] Bắt đầu Test Vứt Gỗ (F10)...")
         w.test_drop_async()
 
+    # --- Rã Xe Max ---
+    def _rx_on_notches_change(self, val: int):
+        w: RaXeTurnWorker = self.workers["ra_xe"]
+        w.notches_per_roll = max(1, int(val))
+        self.rx_notches_val.setText(f"{w.notches_per_roll} nấc")
+        self._save_turn_params()
+
+    def _rx_on_pause_change(self, val: int):
+        w: RaXeTurnWorker = self.workers["ra_xe"]
+        w.pause_between_rolls = round(max(1, int(val)) * 0.05, 2)
+        self.rx_pause_val.setText(f"{w.pause_between_rolls:.2f}s")
+        self._save_turn_params()
+
+    def _rx_reset_defaults(self):
+        self.rx_notches_slider.setValue(15)
+        self.rx_pause_slider.setValue(10)  # 0.50s
+        self._append_log("[Rã Xe] Đã khôi phục mặc định: 15 nấc / nghỉ 0.50s.")
+
     # ================= CLEAN SHUTDOWN =================
     def closeEvent(self, event):
         self.app_closing.set()
         self._ui_timer.stop()
         self._stop_active_turn(silent=True)
+        try:
+            self.mini_hud.close()
+        except Exception:
+            pass
         event.accept()
 
 
