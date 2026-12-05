@@ -1,6 +1,6 @@
 {
-  "threshold": 0.65,
-  "cooldown": 0.35,
+  "threshold": 0.68,
+  "cooldown": 0.3,
   "scan_interval": 0.025,
   "once_per_appear": true,
   "auto_drop_full": true,
