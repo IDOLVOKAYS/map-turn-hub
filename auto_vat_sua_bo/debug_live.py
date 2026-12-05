@@ -105,8 +105,12 @@ def on_f5():
 
     cv2.imwrite(str(OUT_DIR / f"shot_{shot_idx:03d}.jpg"), target)
     hsv = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)
-    mag = ((hsv[:, :, 0] >= 150) & (hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 120)).astype(np.uint8) * 255
-    cv2.imwrite(str(OUT_DIR / f"magenta_{shot_idx:03d}.png"), mag)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    arc_vis = (
+        ((((H >= 145) | (H <= 6)) & (S >= 45)) | ((H >= 42) & (H <= 95) & (S >= 85)))
+        & (V >= 120)
+    ).astype(np.uint8) * 255
+    cv2.imwrite(str(OUT_DIR / f"arc_mask_{shot_idx:03d}.png"), arc_vis)
 
     if result:
         dbg = draw_debug(
@@ -114,9 +118,9 @@ def on_f5():
             result["arc_cx"], result["arc_half"], result["needle"], result["key"] or "?"
         )
         cv2.imwrite(str(OUT_DIR / f"debug_{shot_idx:03d}.jpg"), dbg)
-        print(f"  OK! Đã lưu debug_output/debug_{shot_idx:03d}.jpg")
+        print(f"  OK! Đã lưu debug_output/debug_{shot_idx:03d}.jpg (color={result.get('color')})")
     else:
-        print("  Trả None - xem debug_output/shot_xxx.jpg và magenta_xxx.png")
+        print("  Trả None - xem debug_output/shot_xxx.jpg và arc_mask_xxx.png")
 
 def _get_circle(gray):
     blurred = cv2.GaussianBlur(gray, (5,5), 1)

@@ -99,8 +99,7 @@ def build_glyph_templates() -> dict[str, list[np.ndarray]]:
     templates: dict[str, list[np.ndarray]] = {}
     for ch in "WASD":
         variants: list[np.ndarray] = []
-        p = APP_DIR / f"glyph_{ch}.png"
-        if p.exists():
+        for p in sorted(APP_DIR.glob(f"glyph_{ch}*.png")):
             img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
             if img is not None:
                 variants.append(cv2.resize(img, (24, 24), interpolation=cv2.INTER_AREA))
@@ -166,11 +165,32 @@ def _recognize_key(gray: np.ndarray, cx: float, cy: float, R: float) -> str | No
     return best_ch if best_s >= 0.45 else None
 
 
+def _extract_best_arc(mask_bool: np.ndarray, cx: float, cy: float) -> tuple[float, float, int] | None:
+    """Bridge ~4px needle gap on an arc mask and return (arc_cx, arc_half, pixel_count) if valid."""
+    mag_bridged = cv2.morphologyEx(mask_bool.astype(np.uint8), cv2.MORPH_CLOSE, _CLOSE_KERNEL)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mag_bridged)
+    if num_labels < 2:
+        return None
+    best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    ys, xs = np.where((labels == best_lbl) & mask_bool)
+    if len(xs) < 60:
+        return None
+
+    angles_p = np.degrees(np.arctan2(ys - cy, xs - cx)) % 360.0
+    rads_p = np.radians(angles_p)
+    arc_cx = float(np.degrees(np.arctan2(np.sin(rads_p).mean(), np.cos(rads_p).mean())) % 360.0)
+    arc_diffs = np.abs((angles_p - arc_cx + 180.0) % 360.0 - 180.0)
+    arc_half = float(np.percentile(arc_diffs, 97))
+    if arc_half < 5.0 or arc_half > 75.0:
+        return None
+    return arc_cx, arc_half, int(len(xs))
+
+
 def detect_minigame(bgr: np.ndarray) -> dict | None:
-    """Detect circular skillcheck anchored by static PRESS text, pure-white needle, and magenta arc."""
+    """Detect circular skillcheck anchored by PRESS text, pure-white needle, and multi-color target arc."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
-    # ── 1. Anchor exact circle center (cx, cy) via static PRESS template ──
+    # ── 1. Anchor exact circle center (cx, cy) & glyph center via static PRESS template ──
     if PRESS_TEMPLATE is None:
         return None
     ph, pw = PRESS_TEMPLATE.shape
@@ -182,46 +202,61 @@ def detect_minigame(bgr: np.ndarray) -> dict | None:
     if max_val < 0.70:
         return None
 
-    # PRESS template was cropped at dx=-28..+28, dy=+16..+32 relative to exact circle center
     cx = float(max_loc[0] + pw / 2.0)
-    cy = float(max_loc[1] - 16.0)
-    R = 95.0  # exact outer arc radius at 1080p
+    cy = float(max_loc[1] - 11.0)        # exact geometric center of circle, ring & needle
+    glyph_cy = float(max_loc[1] - 16.0)  # vertical center of W/A/S/D glyph above PRESS
+    R = 95.0                             # exact outer arc radius at 1080p
 
-    # ── 2. Pure magenta arc in ring [0.78*R, 1.15*R], largest connected component only ──
+    # ── 2. Multi-color target arc in ring [0.80*R, 1.08*R] ──
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     Y_i, X_i = np.ogrid[: bgr.shape[0], : bgr.shape[1]]
     dist_map = np.sqrt((X_i - cx) ** 2 + (Y_i - cy) ** 2)
-    ring_mask = (dist_map >= 0.78 * R) & (dist_map <= 1.15 * R)
-    mag = (
-        (hsv[:, :, 0] >= 150)
-        & (hsv[:, :, 1] >= 45)
-        & (hsv[:, :, 2] >= 120)
-        & ring_mask
-    ).astype(np.uint8)
+    ring_mask = (dist_map >= 0.80 * R) & (dist_map <= 1.08 * R)
 
-    # Bridge the ~4px gap when the white needle overlaps the magenta arc
-    mag_bridged = cv2.morphologyEx(mag, cv2.MORPH_CLOSE, _CLOSE_KERNEL)
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mag_bridged)
-    if num_labels < 2:
-        return None
-    best_lbl = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    ys, xs = np.where((labels == best_lbl) & (mag > 0))
-    if len(xs) < 60:
-        return None
+    arc_found: tuple[float, float, int] | None = None
+    arc_color = "unknown"
 
-    angles_p = np.degrees(np.arctan2(ys - cy, xs - cx)) % 360.0
-    rads_p = np.radians(angles_p)
-    arc_cx = float(np.degrees(np.arctan2(np.sin(rads_p).mean(), np.cos(rads_p).mean())) % 360.0)
-    arc_diffs = np.abs((angles_p - arc_cx + 180.0) % 360.0 - 180.0)
-    arc_half = float(np.percentile(arc_diffs, 97))
-    if arc_half > 75.0:
-        return None
+    # 2a. Dynamic theme hue matching from the opaque dark center disk (handles green, pink, & any new theme color)
+    inner_mask = (dist_map <= 0.40 * R) & (S >= 70) & (V >= 18) & (V <= 120)
+    if int(inner_mask.sum()) >= 180:
+        h_rad = np.radians(H[inner_mask].astype(np.float32) * 2.0)
+        sin_m, cos_m = float(np.sin(h_rad).mean()), float(np.cos(h_rad).mean())
+        if np.hypot(sin_m, cos_m) >= 0.70:
+            c_hue = (float(np.degrees(np.arctan2(sin_m, cos_m))) % 360.0) / 2.0
+            h_f = H.astype(np.float32)
+            h_diff = np.minimum(np.abs(h_f - c_hue), 180.0 - np.abs(h_f - c_hue))
+            min_s = 115 if 95.0 <= c_hue <= 130.0 else 55
+            min_v = 145 if 12.0 <= c_hue <= 42.0 else 120
+            dyn_mask = (h_diff <= 15.0) & (S >= min_s) & (V >= min_v) & ring_mask
+            arc_found = _extract_best_arc(dyn_mask, cx, cy)
+            if arc_found is not None:
+                arc_color = f"hue:{c_hue:.0f}"
 
-    # ── 3. Pure-white needle via 360 radial rays [0.55*R, 0.98*R] ──
-    # Pure white has high min(B,G,R) AND near-zero saturation (rejects pink arc & tan dirt)
+    # 2b. Fallback explicit color masks (if center disk is neutral dark grey/black)
+    if arc_found is None:
+        candidates = (
+            ("green",   (H >= 42) & (H <= 95) & (S >= 85) & (V >= 130) & ring_mask),
+            ("magenta", ((H >= 145) | (H <= 6)) & (S >= 45) & (V >= 120) & ring_mask),
+            ("cyan",    (H >= 85) & (H <= 105) & (S >= 120) & (V >= 165) & ring_mask),
+            ("yellow",  (H >= 10) & (H <= 38) & (S >= 130) & (V >= 175) & ring_mask),
+            ("purple",  (H >= 125) & (H < 145) & (S >= 85) & (V >= 135) & ring_mask),
+        )
+        for cname, cmask in candidates:
+            cand = _extract_best_arc(cmask, cx, cy)
+            if cand is not None and (arc_found is None or cand[2] > arc_found[2]):
+                arc_found = cand
+                arc_color = cname
+
+    if arc_found is None:
+        return None
+    arc_cx, arc_half, _ = arc_found
+
+    # ── 3. Pure-white needle via 360 radial rays [0.52*R, 0.98*R] ──
+    # Pure white has high min(B,G,R) AND near-zero saturation (rejects colored arc & tan dirt)
     min_bgr = bgr.min(axis=2).astype(np.float32)
-    white_score = min_bgr - 2.0 * hsv[:, :, 1].astype(np.float32)
-    rs = np.linspace(0.55 * R, 0.98 * R, 18)
+    white_score = min_bgr - 2.0 * S.astype(np.float32)
+    rs = np.linspace(0.52 * R, 0.98 * R, 18)
     r_xs = np.clip((cx + np.outer(_RAY_COS, rs)).astype(int), 0, gray.shape[1] - 1)
     r_ys = np.clip((cy + np.outer(_RAY_SIN, rs)).astype(int), 0, gray.shape[0] - 1)
     ray_scores = white_score[r_ys, r_xs].mean(axis=1)
@@ -229,8 +264,8 @@ def detect_minigame(bgr: np.ndarray) -> dict | None:
         return None
     a_needle = float(_RAY_ANGLES[int(np.argmax(ray_scores))])
 
-    # ── 4. Recognize key (W/A/S/D) right at exact circle center ──
-    key = _recognize_key(gray, cx, cy, R)
+    # ── 4. Recognize key (W/A/S/D) above PRESS inside center disk ──
+    key = _recognize_key(gray, cx, glyph_cy, R)
 
     return {
         "key":      key,
@@ -240,6 +275,7 @@ def detect_minigame(bgr: np.ndarray) -> dict | None:
         "cx":       cx,
         "cy":       cy,
         "R":        R,
+        "color":    arc_color,
     }
 
 
@@ -627,8 +663,12 @@ class AutoMilkCowApp(ctk.CTk):
             return
         self.template_gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         tpl_hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-        tpl_pink = int(((tpl_hsv[:, :, 0] >= 150) & (tpl_hsv[:, :, 1] >= 45) & (tpl_hsv[:, :, 2] >= 120)).sum())
-        self.template_has_pink = tpl_pink >= 30
+        th_h, th_s, th_v = tpl_hsv[:, :, 0], tpl_hsv[:, :, 1], tpl_hsv[:, :, 2]
+        tpl_colored = int((
+            ((((th_h >= 145) | (th_h <= 6)) & (th_s >= 45)) | ((th_h >= 42) & (th_h <= 95) & (th_s >= 80)))
+            & (th_v >= 120)
+        ).sum())
+        self.template_has_pink = tpl_colored >= 30
         h, w = self.template_gray.shape
         self.template_size = (w, h)
 
@@ -786,13 +826,17 @@ class AutoMilkCowApp(ctk.CTk):
                 best = float(max_val)
                 best_box = (max_loc[0], max_loc[1], nw, nh)
 
-        # Verify the pink cow icon is actually present inside the matched banner
+        # Verify the colored cow icon (pink or green) is actually present inside the matched banner
         if best_box is not None and self.template_has_pink and best >= 0.45:
             bx, by, bw, bh = best_box
             patch = screen_bgr[by : by + bh, bx : bx + bw]
             hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-            pink_px = int(((hsv[:, :, 0] >= 150) & (hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 120)).sum())
-            if pink_px < 25:
+            ph_h, ph_s, ph_v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            icon_px = int((
+                ((((ph_h >= 145) | (ph_h <= 6)) & (ph_s >= 45)) | ((ph_h >= 42) & (ph_h <= 95) & (ph_s >= 80)))
+                & (ph_v >= 120)
+            ).sum())
+            if icon_px < 25:
                 return 0.0
 
         return best
