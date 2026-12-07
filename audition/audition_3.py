@@ -66,11 +66,13 @@ space_lead_px = 3.0           # Độ bấm sớm SPACE trước tâm vạch sá
 
 # Tuỳ chọn giới hạn 50% cho cấp 12 phím (có thể bấm F4 để bật/tắt ngay lúc đang chạy)
 limit_12key_50pct = False
+auto_join_room = False
 TARGET_KEY_COUNT = 12
 HIGH_KEY_WIN_RATE = 0.50
 
 VK_F3 = 0x72       # Bật / Tắt tool
 VK_F4 = 0x73       # Bật / Tắt chế độ 50% ở cấp 12 phím
+VK_F6 = 0x75       # Bật / Tắt tự động vào phòng có sẵn & Sẵn sàng
 VK_F9 = 0x78       # Chụp ảnh debug (tránh F8 Console của FiveM)
 VK_OEM_4 = 0xDB    # Phím '['
 VK_OEM_6 = 0xDD    # Phím ']'
@@ -241,7 +243,7 @@ def tap_key(key_name: str, hold: float = ARROW_HOLD_SEC, hwnd=None):
 
 def grab_bgr(sct, region):
     try:
-        return np.array(sct.grab(region))[:, :, :3]
+        return np.asarray(sct.grab(region))[:, :, :3]
     except Exception:
         return None
 
@@ -499,8 +501,8 @@ def detect_ball_x_in_strip(strip_bgr: np.ndarray, scale: float = 1.0):
 
 # ---------------- 6. LUỒNG PHÍM NÓNG ----------------
 def hotkey_listener():
-    global running, space_lead_px, limit_12key_50pct
-    prev_f3 = prev_f4 = prev_f9 = prev_l = prev_r = False
+    global running, space_lead_px, limit_12key_50pct, auto_join_room
+    prev_f3 = prev_f4 = prev_f6 = prev_f9 = prev_l = prev_r = False
 
     while not stop_event.is_set():
         d3 = bool(user32.GetAsyncKeyState(VK_F3) & 0x8000)
@@ -525,6 +527,12 @@ def hotkey_listener():
             mode_txt = f"BẬT (50% thắng ở >= {TARGET_KEY_COUNT} phím)" if limit_12key_50pct else "TẮT (Thắng 100% mọi cấp)"
             print(f"\n[!] Chế độ giới hạn {TARGET_KEY_COUNT} phím: {mode_txt}")
         prev_f4 = d4
+
+        d6 = bool(user32.GetAsyncKeyState(VK_F6) & 0x8000)
+        if d6 and not prev_f6:
+            auto_join_room = not auto_join_room
+            print(f"\n[!] Tự động vào phòng có sẵn & Sẵn sàng (F6): {'BẬT' if auto_join_room else 'TẮT'}")
+        prev_f6 = d6
 
         dl = bool(user32.GetAsyncKeyState(VK_OEM_4) & 0x8000)
         if dl and not prev_l:
@@ -595,6 +603,15 @@ def main():
 
     hwnd, title = find_fivem_window()
     decider_12 = BalancedRateDecider(win_rate=HIGH_KEY_WIN_RATE, deck_size=4)
+    room_helper = None
+    try:
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if root_dir not in sys.path:
+            sys.path.insert(0, root_dir)
+        from hub_core.audition_room import QueenDanceRoomHelper
+        room_helper = QueenDanceRoomHelper(on_log=print)
+    except Exception:
+        room_helper = None
 
     print("=" * 68)
     print("   FIVEM AUTO AUDITION V3 - NÚT ĐỎ BẤM NGƯỢC + DELAY ĐẦU 0.2S")
@@ -606,7 +623,7 @@ def main():
         print(f"-> Đã kết nối FiveM    : {title} | Vùng game: {get_game_rect(hwnd)}")
     else:
         print(f"-> Chưa thấy FiveM     : Sẽ tự quét màn hình ({get_game_rect(None)})")
-    print("-> Phím nóng           : F3 (Bật/Tắt) | F4 (Bật/Tắt 50% 12 phím) | [ / ] (Space) | F9 (Debug) | END")
+    print("-> Phím nóng           : F3 (Bật/Tắt) | F4 (50% 12 phím) | F6 (Auto Vào Phòng) | [ / ] (Space) | F9 (Debug) | END")
     print("-> LƯU Ý               : Nhớ đóng bảng Console F8 trong FiveM để game nhận phím!\n")
 
     threading.Thread(target=hotkey_listener, daemon=True).start()
@@ -632,6 +649,7 @@ def main():
     widget_lost_since = None
     last_idle_scan = 0.0
     last_full_fallback = 0.0
+    post_dance_wait_until = 0.0
 
     prev_ball_x = None
     prev_ball_t = 0.0
@@ -676,12 +694,27 @@ def main():
 
             now = time.time()
 
-            # ================= PHA 1: DÒ TÌM KHUNG AUDITION =================
+            # ================= PHA 1: DÒ TÌM KHUNG AUDITION (ƯU TIÊN AUTO PHÒNG NẾU ĐANG BẬT) =================
             if widget is None:
                 if now - last_idle_scan < 0.035:
                     time.sleep(0.008)
                     continue
                 last_idle_scan = now
+
+                full_bgr = None
+                if auto_join_room and room_helper is not None and (now - last_full_fallback >= 0.28):
+                    last_full_fallback = now
+                    full_bgr = grab_bgr(sct, {"left": gx, "top": gy, "width": gw, "height": gh})
+                    if full_bgr is not None:
+                        room_act = room_helper.step(full_bgr, gx, gy, hwnd=hwnd)
+                        if room_act in ("pressed_e", "joined", "clicked_ready"):
+                            post_dance_wait_until = 0.0
+                            continue
+                        if room_act == "ready_wait":
+                            continue
+
+                if auto_join_room and now < post_dance_wait_until:
+                    continue
 
                 sub_reg = {
                     "left": gx + int(gw * 0.12),
@@ -695,13 +728,17 @@ def main():
                         cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sub_reg["left"], sub_reg["top"]
                     )
 
-                if widget is None and (now - last_full_fallback >= 0.6):
+                if widget is None and full_bgr is not None:
+                    widget = locate_audition_widget(cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY), gx, gy)
+                elif widget is None and not auto_join_room and (now - last_full_fallback >= 0.6):
                     last_full_fallback = now
                     full_bgr = grab_bgr(sct, {"left": gx, "top": gy, "width": gw, "height": gh})
                     if full_bgr is not None:
                         widget = locate_audition_widget(cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY), gx, gy)
 
                 if widget is not None:
+                    if room_helper is not None:
+                        room_helper.on_dance_started()
                     sc = widget["scale"]
                     ui_center_x = int(round(widget["target_x"] - 43.5 * sc))
                     is_first_route_of_session = True
@@ -776,8 +813,15 @@ def main():
                         if widget_lost_since is None:
                             widget_lost_since = now
                         elif now - widget_lost_since > 0.8:
-                            print("\n[*] Hết bài nhảy -> Tự động đặt lại chế độ chờ lượt đầu cho bài mới...")
+                            if auto_join_room:
+                                print("\n[*] Hết bài nhảy -> Đang chờ thoát ra & hiện [E] MỞ QUEEN DANCE...")
+                                post_dance_wait_until = now + 25.0
+                            else:
+                                print("\n[*] Hết bài nhảy -> Tự động đặt lại chế độ chờ lượt đầu cho bài mới...")
+                            if room_helper is not None:
+                                room_helper.on_dance_ended()
                             widget = None
+                            last_full_fallback = 0.0
                             is_first_route_of_session = True
                             continue
                     time.sleep(0.015)
