@@ -1,6 +1,6 @@
 """
 ========================================================================
-  MAP TURN HUB - GOM TẤT CẢ 5 TURN VỀ 1 GIAO DIỆN CYBERPUNK NEON (F3)
+  MAP TURN HUB - GOM TẤT CẢ 8 TURN VỀ 1 GIAO DIỆN CYBERPUNK NEON (F3)
 ========================================================================
 - Chọn turn ở cột trái -> Ấn F3 để BẬT / TẮT turn đang chọn.
 - Hỗ trợ thu phóng thông minh (nút - / + trên thanh tiêu đề, Ctrl+Cuộn chuột,
@@ -57,6 +57,7 @@ from hub_core.cyber_widgets import (
     make_turn_icon,
     make_ui_pixmap,
 )
+from hub_core.audition_room import TPL_ROOM_INFO, TPL_SONG_INROOM
 from hub_core.turn_audition import AuditionTurnWorker
 from hub_core.turn_cau_ca import CauCaTurnWorker
 from hub_core.turn_chat_cay import (
@@ -70,6 +71,7 @@ from hub_core.turn_chat_cay import (
 from hub_core.turn_dam_boc import DamBocTurnWorker
 from hub_core.turn_mo_rac import MoRacTurnWorker
 from hub_core.turn_ra_xe import RaXeTurnWorker
+from hub_core.turn_speed_rhythm import SpeedRhythmTurnWorker
 from hub_core.turn_vat_sua_bo import (
     SCAN_CHECK_PATH as VSB_SCAN_CHECK_PATH,
     TEMPLATE_PATH,
@@ -134,6 +136,20 @@ TURN_META = [
             'padding:1px 5px; border-radius:4px; font-weight:600;">SPACE</span> tự động.'
         ),
         "settings_title": "Cài đặt Audition V3",
+    },
+    {
+        "id": "speed_rhythm",
+        "nav_label": "Speed Rhythm V2",
+        "title_main": "AUTO SPEED RHYTHM",
+        "title_accent": "V2",
+        "plain_title": "AUTO SPEED RHYTHM V2",
+        "desc_template": (
+            'Hồi quy vạch Laser 3 làn  •  Bắn phím '
+            '<span style="background:#1c2142; color:#c4b5fd; border:1px solid #6366f1; '
+            'padding:1px 5px; border-radius:4px; font-weight:600;">↑ ↓ ← → SPACE</span> '
+            'chuẩn ms  •  Auto-Tune Perfect.'
+        ),
+        "settings_title": "Cài đặt Speed Rhythm V2 (PRO V3)",
     },
     {
         "id": "vat_sua_bo",
@@ -606,11 +622,17 @@ class MapTurnHubWindow(QMainWindow):
         self.selected_turn_id = "audition"
         self.active_running_turn_id: str | None = None
 
-        # Instantiate all 6 workers
+        # Instantiate all 8 workers
         self.workers = {
             "audition": AuditionTurnWorker(
                 on_log=lambda m: self._post_log("audition", m),
                 on_status=lambda t, c, d: self._post_status("audition", t, c, d),
+                get_hub_hwnd=lambda: int(self.winId()),
+            ),
+            "speed_rhythm": SpeedRhythmTurnWorker(
+                on_log=lambda m: self._post_log("speed_rhythm", m),
+                on_status=lambda t, c, d: self._post_status("speed_rhythm", t, c, d),
+                get_hub_hwnd=lambda: int(self.winId()),
             ),
             "vat_sua_bo": VatSuaBoTurnWorker(
                 on_log=lambda m: self._post_log("vat_sua_bo", m),
@@ -670,6 +692,12 @@ class MapTurnHubWindow(QMainWindow):
         self._auto_fit_timer = QTimer(self)
         self._auto_fit_timer.setSingleShot(True)
         self._auto_fit_timer.timeout.connect(self._on_auto_fit_timeout)
+
+        # Debounce timer for disk JSON writes while dragging sliders (zero UI micro-stutter)
+        self._dirty_saves: set[str] = set()
+        self._save_debounce_timer = QTimer(self)
+        self._save_debounce_timer.setSingleShot(True)
+        self._save_debounce_timer.timeout.connect(self._flush_pending_saves)
 
         # Global F3 hotkey thread
         self._hotkey_thread = threading.Thread(target=self._hotkey_loop, daemon=True)
@@ -872,7 +900,7 @@ class MapTurnHubWindow(QMainWindow):
         self.body_lay.setSpacing(_px(12, s, 8))
 
         self.sidebar.setFixedWidth(_px(230, s, 152))
-        self.sb_lay.setSpacing(_px(7, s, 4))
+        self.sb_lay.setSpacing(_px(5.5, s, 3))
 
         self.logo_widget.set_ui_scale(s)
         self.brand_title.setStyleSheet(
@@ -890,8 +918,8 @@ class MapTurnHubWindow(QMainWindow):
             btn.set_ui_scale(s)
 
         # Sidebar footer
-        self.fc_lay.setContentsMargins(_px(11, s, 7), _px(10, s, 7), _px(11, s, 7), _px(10, s, 7))
-        self.fc_lay.setSpacing(_px(8, s, 5))
+        self.fc_lay.setContentsMargins(_px(11, s, 7), _px(8, s, 6), _px(11, s, 7), _px(8, s, 6))
+        self.fc_lay.setSpacing(_px(6, s, 4))
         self.topmost_switch.set_ui_scale(s)
         self.top_lbl.setStyleSheet(f"color: #e2e8ff; font-size: {_px(11.5, s, 9)}px; font-weight: 600;")
         adm_ok = is_admin()
@@ -936,13 +964,29 @@ class MapTurnHubWindow(QMainWindow):
         b_sz = _px(15, s, 12)
         i_sz = _px(17, s, 13)
         self.aud_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
+        self.sr_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
+        self.sr_space_ico.setPixmap(make_ui_pixmap("bolt", "#a78bfa", b_sz))
         self.mr_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
         self.rx_bolt_ico.setPixmap(make_ui_pixmap("bolt", "#38bdf8", b_sz))
-        for ico in (self.aud_info_ico, self.cc_info_ico, self.db_info_ico, self.mr_info_ico, self.rx_info_ico):
+        for ico in (
+            self.aud_info_ico,
+            self.sr_info_ico,
+            self.cc_info_ico,
+            self.db_info_ico,
+            self.mr_info_ico,
+            self.rx_info_ico,
+        ):
             ico.setPixmap(make_ui_pixmap("info", "#38bdf8", i_sz))
 
         info_font = f"color: #b7c4e6; font-size: {_px(11.5, s, 9)}px;"
-        for lbl in (self.aud_info_txt, self.cc_info_txt, self.db_info_txt, self.mr_info_txt, self.rx_info_txt):
+        for lbl in (
+            self.aud_info_txt,
+            self.sr_info_txt,
+            self.cc_info_txt,
+            self.db_info_txt,
+            self.mr_info_txt,
+            self.rx_info_txt,
+        ):
             lbl.setStyleSheet(info_font)
 
         for cb in self._scalable_checkboxes:
@@ -1227,7 +1271,7 @@ class MapTurnHubWindow(QMainWindow):
         ver_bars = QLabel("///")
         ver_bars.setStyleSheet("color: #7c3aed; font-size: 10px; font-weight: 900;")
         ver_row.addWidget(ver_bars)
-        self.ver_txt = QLabel("Map Turn Hub v2.1")
+        self.ver_txt = QLabel("Map Turn Hub v2.2")
         ver_row.addWidget(self.ver_txt)
         ver_row.addStretch()
         self.sb_lay.addLayout(ver_row)
@@ -1339,6 +1383,7 @@ class MapTurnHubWindow(QMainWindow):
         self.set_lay.addWidget(self.settings_stack, 1)
 
         self._build_panel_audition()
+        self._build_panel_speed_rhythm()
         self._build_panel_vat_sua_bo()
         self._build_panel_cau_ca()
         self._build_panel_dam_boc()
@@ -1375,6 +1420,7 @@ class MapTurnHubWindow(QMainWindow):
         self.log_box = QTextEdit()
         self.log_box.setObjectName("LogText")
         self.log_box.setReadOnly(True)
+        self.log_box.document().setMaximumBlockCount(200)
         self.lc_lay.addWidget(self.log_box)
 
         self.mf_lay.addWidget(log_card)
@@ -1393,24 +1439,44 @@ class MapTurnHubWindow(QMainWindow):
     def _build_panel_audition(self):
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 1, 2, 1)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 2, 0)
+        lay.setSpacing(4)
 
         sl_card = QFrame()
         sl_card.setObjectName("SubRowCard")
         sl_lay = QVBoxLayout(sl_card)
-        sl_lay.setContentsMargins(10, 6, 10, 6)
-        sl_lay.setSpacing(4)
+        sl_lay.setContentsMargins(10, 5, 10, 5)
+        sl_lay.setSpacing(3)
 
         row_top = QHBoxLayout()
+        row_top.setSpacing(5)
         self.aud_bolt_ico = QLabel()
         row_top.addWidget(self.aud_bolt_ico)
-        row_top.addSpacing(2)
-        row_top.addWidget(QLabel("Độ bấm sớm SPACE (tinh chỉnh Perfect, phím [ / ])"))
-        row_top.addStretch()
+        row_top.addWidget(QLabel("Bấm sớm SPACE ([ / ]):"))
         self.aud_lead_val = QLabel("+3.0 px")
         self.aud_lead_val.setObjectName("ValuePill")
         row_top.addWidget(self.aud_lead_val)
+        row_top.addStretch()
+
+        tpl_room_btn = QPushButton("  Chụp mẫu phòng")
+        tpl_room_btn.setObjectName("CyberSubBtn")
+        tpl_room_btn.setIcon(QIcon(make_ui_pixmap("camera", "#c4b5fd", 14)))
+        tpl_room_btn.setIconSize(QSize(13, 13))
+        tpl_room_btn.setToolTip(
+            "Đã có sẵn mẫu phòng ♪ Anesthesia! Bấm nếu muốn kéo chụp lại thẻ phòng bài hát khác."
+        )
+        tpl_room_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tpl_room_btn.clicked.connect(self._aud_capture_room_tpl)
+        self._scalable_action_btns.append((tpl_room_btn, 25))
+        row_top.addWidget(tpl_room_btn)
+
+        dbg_btn = QPushButton("Debug (F9)")
+        dbg_btn.setObjectName("CyberActionBtn")
+        dbg_btn.setToolTip("Chụp ảnh màn hình Audition lưu vào audition/audition_debug.png")
+        dbg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dbg_btn.clicked.connect(self._aud_debug_capture)
+        self._scalable_action_btns.append((dbg_btn, 25))
+        row_top.addWidget(dbg_btn)
         sl_lay.addLayout(row_top)
 
         self.aud_lead_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1422,9 +1488,37 @@ class MapTurnHubWindow(QMainWindow):
 
         cb_card = QFrame()
         cb_card.setObjectName("SubRowCard")
-        cb_lay = QHBoxLayout(cb_card)
-        cb_lay.setContentsMargins(10, 5, 10, 5)
-        self.aud_limit12_cb = CyberCheckBox("Giới hạn 50% thắng ở cấp >= 12 phím (phím tắt F4)")
+        cb_lay = QVBoxLayout(cb_card)
+        cb_lay.setContentsMargins(10, 4, 10, 5)
+        cb_lay.setSpacing(2)
+
+        ar_row = QHBoxLayout()
+        ar_row.setSpacing(8)
+        self.aud_autoroom_cb = CyberCheckBox("Tự vào phòng:")
+        self.aud_autoroom_cb.setChecked(True)
+        self.aud_autoroom_cb.toggled.connect(self._on_aud_autoroom_toggle)
+        self._scalable_checkboxes.append(self.aud_autoroom_cb)
+        ar_row.addWidget(self.aud_autoroom_cb)
+
+        self.aud_room_mode_combo = QComboBox()
+        self.aud_room_mode_combo.addItems([
+            "Vào phòng sẵn (Anesthesia → Sẵn sàng)",
+            "Tạo phòng mới: 1 người (Solo)",
+            "Tạo phòng mới: Đợi 2 người",
+            "Tạo phòng mới: Đợi 3 người",
+            "Tạo phòng mới: Đợi 4 người",
+            "Tạo phòng mới: Đợi 5 người",
+        ])
+        self.aud_room_mode_combo.setCurrentIndex(0)
+        self.aud_room_mode_combo.setToolTip(
+            "• Vào phòng sẵn: Tự nhấn [E] → tìm đúng thẻ phòng Anesthesia → bấm THAM GIA → bấm SẴN SÀNG\n"
+            "• Tạo phòng mới: Tự tạo phòng → chọn Anesthesia — NCS → đợi đủ 1..5 người Sẵn Sàng → BẮT ĐẦU"
+        )
+        self.aud_room_mode_combo.currentIndexChanged.connect(self._on_aud_room_mode_change)
+        ar_row.addWidget(self.aud_room_mode_combo, 1)
+        cb_lay.addLayout(ar_row)
+
+        self.aud_limit12_cb = CyberCheckBox("Giới hạn 50% thắng ở cấp >= 12 phím (phím tắt F4)  ")
         self.aud_limit12_cb.toggled.connect(self._on_aud_limit12_toggle)
         self._scalable_checkboxes.append(self.aud_limit12_cb)
         cb_lay.addWidget(self.aud_limit12_cb)
@@ -1433,33 +1527,130 @@ class MapTurnHubWindow(QMainWindow):
         info = QFrame()
         info.setObjectName("InfoBox")
         info_lay = QHBoxLayout(info)
-        info_lay.setContentsMargins(10, 6, 10, 6)
+        info_lay.setContentsMargins(10, 5, 10, 5)
         info_lay.setSpacing(8)
         self.aud_info_ico = QLabel()
         info_lay.addWidget(self.aud_info_ico, 0, Qt.AlignmentFlag.AlignTop)
         self.aud_info_txt = QLabel(
-            "• Nút ĐỎ đảo chiều tự động: ↑→↓, ↓→↑, ←→→, →→←.\n"
-            "• Tự động đợi hết đếm ngược 3-2-1 + delay 0.22s ở lượt đầu tiên.\n"
-            "• Lưu ý: Đóng bảng Console F8 trong FiveM để game nhận phím."
+            "• Vào phòng sẵn (delay 1–2s): Nhấn [E] → chỉ vào đúng phòng ♪ Anesthesia → bấm SẴN SÀNG (không bấm nhầm HỦY SẴN SÀNG, tự rời nếu sai bài).\n"
+            "• Tạo phòng mới: Tự tạo phòng chọn Anesthesia & đợi đủ người. Vào bài tự nhảy chuẩn (Nút ĐỎ đảo chiều, đóng F8)."
         )
         self.aud_info_txt.setWordWrap(True)
         info_lay.addWidget(self.aud_info_txt, 1)
         lay.addWidget(info)
-
-        btn_row = QHBoxLayout()
-        dbg_btn = QPushButton("  Chụp ảnh Debug Audition (F9)")
-        dbg_btn.setObjectName("CyberActionBtn")
-        dbg_btn.setIcon(QIcon(make_ui_pixmap("doc", "#c4b5fd", 15)))
-        dbg_btn.setIconSize(QSize(14, 14))
-        dbg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        dbg_btn.clicked.connect(self._aud_debug_capture)
-        self._scalable_action_btns.append((dbg_btn, 34))
-        btn_row.addWidget(dbg_btn)
-        btn_row.addStretch()
-        lay.addLayout(btn_row)
         lay.addStretch()
 
         self.panel_indices["audition"] = self.settings_stack.addWidget(self._wrap_scroll(page))
+
+    # ---------- PANEL 1B: SPEED RHYTHM V2 ----------
+    def _build_panel_speed_rhythm(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 2, 0)
+        lay.setSpacing(4)
+
+        sl_card = QFrame()
+        sl_card.setObjectName("SubRowCard")
+        sl_row = QHBoxLayout(sl_card)
+        sl_row.setContentsMargins(10, 5, 10, 6)
+        sl_row.setSpacing(14)
+
+        col_l = QVBoxLayout()
+        col_l.setSpacing(3)
+        r1 = QHBoxLayout()
+        r1.setSpacing(4)
+        self.sr_bolt_ico = QLabel()
+        r1.addWidget(self.sr_bolt_ico)
+        r1.addWidget(QLabel("Bù trễ Nốt ↑↓←→:"))
+        r1.addStretch()
+        self.sr_note_lead_val = QLabel("+14.0 ms")
+        self.sr_note_lead_val.setObjectName("ValuePill")
+        r1.addWidget(self.sr_note_lead_val)
+        col_l.addLayout(r1)
+
+        self.sr_note_lead_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sr_note_lead_slider.setRange(-50, 450)  # -5.0 .. +45.0 ms
+        self.sr_note_lead_slider.setValue(140)
+        self.sr_note_lead_slider.valueChanged.connect(self._on_sr_note_lead_change)
+        col_l.addWidget(self.sr_note_lead_slider)
+        sl_row.addLayout(col_l, 1)
+
+        col_r = QVBoxLayout()
+        col_r.setSpacing(3)
+        r2 = QHBoxLayout()
+        r2.setSpacing(4)
+        self.sr_space_ico = QLabel()
+        r2.addWidget(self.sr_space_ico)
+        r2.addWidget(QLabel("Bù trễ SPACE ([ / ]):"))
+        r2.addStretch()
+        self.sr_space_lead_val = QLabel("+14.0 ms")
+        self.sr_space_lead_val.setObjectName("ValuePill")
+        r2.addWidget(self.sr_space_lead_val)
+        col_r.addLayout(r2)
+
+        self.sr_space_lead_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sr_space_lead_slider.setRange(-50, 450)
+        self.sr_space_lead_slider.setValue(140)
+        self.sr_space_lead_slider.valueChanged.connect(self._on_sr_space_lead_change)
+        col_r.addWidget(self.sr_space_lead_slider)
+        sl_row.addLayout(col_r, 1)
+        lay.addWidget(sl_card)
+
+        cb_card = QFrame()
+        cb_card.setObjectName("SubRowCard")
+        cb_lay = QVBoxLayout(cb_card)
+        cb_lay.setContentsMargins(10, 4, 10, 5)
+        cb_lay.setSpacing(2)
+
+        top_cb_row = QHBoxLayout()
+        top_cb_row.setSpacing(6)
+        self.sr_autotune_cb = CyberCheckBox("Tự hiệu chỉnh Perfect (Auto-Tune)  ")
+        self.sr_autotune_cb.setChecked(True)
+        self.sr_autotune_cb.toggled.connect(self._on_sr_autotune_toggle)
+        self._scalable_checkboxes.append(self.sr_autotune_cb)
+        top_cb_row.addWidget(self.sr_autotune_cb)
+        top_cb_row.addStretch()
+
+        rst_sr_btn = QPushButton("Mặc định")
+        rst_sr_btn.setObjectName("CyberSubBtn")
+        rst_sr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_sr_btn.setToolTip("Đặt lại bù trễ Nốt & SPACE về +14.0 ms")
+        rst_sr_btn.clicked.connect(self._sr_reset_defaults)
+        self._scalable_action_btns.append((rst_sr_btn, 25))
+        top_cb_row.addWidget(rst_sr_btn)
+
+        sr_dbg_btn = QPushButton("Debug (F9)")
+        sr_dbg_btn.setObjectName("CyberActionBtn")
+        sr_dbg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sr_dbg_btn.setToolTip("Chụp ảnh màn hình Speed Rhythm lưu vào audition/speed_rhythm_annotated.png")
+        sr_dbg_btn.clicked.connect(self._sr_debug_capture)
+        self._scalable_action_btns.append((sr_dbg_btn, 25))
+        top_cb_row.addWidget(sr_dbg_btn)
+        cb_lay.addLayout(top_cb_row)
+
+        self.sr_limit_cb = CyberCheckBox("Giới hạn 50% thắng ở cấp >= 11 nốt (phím tắt F4)  ")
+        self.sr_limit_cb.toggled.connect(self._on_sr_limit_toggle)
+        self._scalable_checkboxes.append(self.sr_limit_cb)
+        cb_lay.addWidget(self.sr_limit_cb)
+        lay.addWidget(cb_card)
+
+        info = QFrame()
+        info.setObjectName("InfoBox")
+        info_lay = QHBoxLayout(info)
+        info_lay.setContentsMargins(10, 5, 10, 5)
+        info_lay.setSpacing(8)
+        self.sr_info_ico = QLabel()
+        info_lay.addWidget(self.sr_info_ico, 0, Qt.AlignmentFlag.AlignTop)
+        self.sr_info_txt = QLabel(
+            "• Dành cho chế độ nhảy 3 làn ngang (Speed Rhythm V2): Hồi quy vạch laser toàn lượt + luồng bắn phím TIME_CRITICAL.\n"
+            "• Phím [ / ] giảm/tăng 1.0 ms bù trễ  •  Auto-Tune tự đọc chữ PERFECT / RẤT TỐT dưới COMBO để tinh chỉnh."
+        )
+        self.sr_info_txt.setWordWrap(True)
+        info_lay.addWidget(self.sr_info_txt, 1)
+        lay.addWidget(info)
+        lay.addStretch()
+
+        self.panel_indices["speed_rhythm"] = self.settings_stack.addWidget(self._wrap_scroll(page))
 
     # ---------- PANEL 2: VẮT SỮA BÒ ----------
     def _build_panel_vat_sua_bo(self):
@@ -2208,6 +2399,56 @@ class MapTurnHubWindow(QMainWindow):
                 self.aud_limit12_cb.setChecked(lim)
                 self.aud_limit12_cb.blockSignals(False)
                 self.workers["audition"].limit_12key_50pct = lim
+            if "auto_room" in aud:
+                ar_en = bool(aud["auto_room"])
+                self.aud_autoroom_cb.blockSignals(True)
+                self.aud_autoroom_cb.setChecked(ar_en)
+                self.aud_autoroom_cb.blockSignals(False)
+                self.workers["audition"].auto_room = ar_en
+                self.aud_room_mode_combo.setEnabled(ar_en)
+            mode_str = str(aud.get("auto_room_mode", "join"))
+            np_cnt = max(1, min(5, int(aud.get("auto_room_players", 1))))
+            self.workers["audition"].auto_room_players = np_cnt
+            if mode_str == "host":
+                self.workers["audition"].auto_room_mode = "host"
+                combo_idx = np_cnt  # 1..5 -> index 1..5
+            else:
+                self.workers["audition"].auto_room_mode = "join"
+                combo_idx = 0
+            self.aud_room_mode_combo.blockSignals(True)
+            self.aud_room_mode_combo.setCurrentIndex(combo_idx)
+            self.aud_room_mode_combo.blockSignals(False)
+
+        # Speed Rhythm V2
+        sr = tp.get("speed_rhythm", {})
+        if isinstance(sr, dict):
+            w_sr: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+            if "note_latency_ms" in sr:
+                nl = max(-5.0, min(45.0, float(sr["note_latency_ms"])))
+                w_sr.note_latency_ms = nl
+                self.sr_note_lead_slider.blockSignals(True)
+                self.sr_note_lead_slider.setValue(int(round(nl * 10)))
+                self.sr_note_lead_slider.blockSignals(False)
+                self.sr_note_lead_val.setText(f"{nl:+.1f} ms")
+            if "space_latency_ms" in sr:
+                sl_v = max(-5.0, min(45.0, float(sr["space_latency_ms"])))
+                w_sr.space_latency_ms = sl_v
+                self.sr_space_lead_slider.blockSignals(True)
+                self.sr_space_lead_slider.setValue(int(round(sl_v * 10)))
+                self.sr_space_lead_slider.blockSignals(False)
+                self.sr_space_lead_val.setText(f"{sl_v:+.1f} ms")
+            if "auto_tune" in sr:
+                at = bool(sr["auto_tune"])
+                w_sr.auto_tune = at
+                self.sr_autotune_cb.blockSignals(True)
+                self.sr_autotune_cb.setChecked(at)
+                self.sr_autotune_cb.blockSignals(False)
+            if "limit_high_50pct" in sr:
+                lim_sr = bool(sr["limit_high_50pct"])
+                w_sr.limit_high_50pct = lim_sr
+                self.sr_limit_cb.blockSignals(True)
+                self.sr_limit_cb.setChecked(lim_sr)
+                self.sr_limit_cb.blockSignals(False)
 
         # Câu Cá
         cc = tp.get("cau_ca", {})
@@ -2265,8 +2506,9 @@ class MapTurnHubWindow(QMainWindow):
                 self.rx_pause_slider.blockSignals(False)
                 self.rx_pause_val.setText(f"{ps:.2f}s")
 
-    def _save_turn_params(self):
+    def _save_turn_params(self, immediate: bool = True):
         w_aud: AuditionTurnWorker = self.workers["audition"]
+        w_sr: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
         w_cc: CauCaTurnWorker = self.workers["cau_ca"]
         w_mr: MoRacTurnWorker = self.workers["mo_rac"]
         w_rx: RaXeTurnWorker = self.workers["ra_xe"]
@@ -2274,6 +2516,15 @@ class MapTurnHubWindow(QMainWindow):
             "audition": {
                 "space_lead_px": w_aud.space_lead_px,
                 "limit_12key_50pct": w_aud.limit_12key_50pct,
+                "auto_room": w_aud.auto_room,
+                "auto_room_mode": w_aud.auto_room_mode,
+                "auto_room_players": w_aud.auto_room_players,
+            },
+            "speed_rhythm": {
+                "note_latency_ms": round(w_sr.note_latency_ms, 1),
+                "space_latency_ms": round(w_sr.space_latency_ms, 1),
+                "auto_tune": w_sr.auto_tune,
+                "limit_high_50pct": w_sr.limit_high_50pct,
             },
             "cau_ca": {
                 "confirm_x": w_cc.confirm_x,
@@ -2294,7 +2545,34 @@ class MapTurnHubWindow(QMainWindow):
                 "pause_between_rolls": w_rx.pause_between_rolls,
             },
         }
-        save_hub_settings(self.hub_cfg)
+        if immediate or not hasattr(self, "_save_debounce_timer"):
+            save_hub_settings(self.hub_cfg)
+        else:
+            self._schedule_cfg_save("hub")
+
+    def _schedule_cfg_save(self, target: str):
+        if not hasattr(self, "_save_debounce_timer"):
+            if target == "hub":
+                save_hub_settings(self.hub_cfg)
+            elif target == "vsb":
+                save_config(self.vsb_cfg)
+            elif target == "ccay":
+                save_chat_cay_config(self.ccay_cfg)
+            return
+        self._dirty_saves.add(target)
+        self._save_debounce_timer.start(220)
+
+    def _flush_pending_saves(self):
+        if not getattr(self, "_dirty_saves", None):
+            return
+        pending = set(self._dirty_saves)
+        self._dirty_saves.clear()
+        if "hub" in pending:
+            save_hub_settings(self.hub_cfg)
+        if "vsb" in pending:
+            save_config(self.vsb_cfg)
+        if "ccay" in pending:
+            save_chat_cay_config(self.ccay_cfg)
 
     def _get_meta(self, turn_id: str) -> dict:
         return next(m for m in TURN_META if m["id"] == turn_id)
@@ -2357,6 +2635,8 @@ class MapTurnHubWindow(QMainWindow):
         tid = self.active_running_turn_id
         meta = self._get_meta(tid)
         self.workers[tid].stop()
+        if tid == "speed_rhythm":
+            self._save_turn_params()
         self.active_running_turn_id = None
         self._ui_timer.setInterval(100)
         if not silent:
@@ -2426,6 +2706,27 @@ class MapTurnHubWindow(QMainWindow):
                 d9 = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
                 if d9 and not prev_f9:
                     self.ui_queue.put(("aud_f9",))
+                prev_f9 = d9
+            elif self.selected_turn_id == "speed_rhythm":
+                prev_f10 = prev_minus = prev_plus = False
+                d4 = bool(user32.GetAsyncKeyState(VK_F4) & 0x8000)
+                if d4 and not prev_f4:
+                    self.ui_queue.put(("sr_f4",))
+                prev_f4 = d4
+
+                dl = bool(user32.GetAsyncKeyState(VK_OEM_4) & 0x8000)
+                if dl and not prev_l and self.toggle_vk != VK_OEM_4:
+                    self.ui_queue.put(("sr_lead_delta", -1.0))
+                prev_l = dl
+
+                dr = bool(user32.GetAsyncKeyState(VK_OEM_6) & 0x8000)
+                if dr and not prev_r and self.toggle_vk != VK_OEM_6:
+                    self.ui_queue.put(("sr_lead_delta", 1.0))
+                prev_r = dr
+
+                d9 = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
+                if d9 and not prev_f9:
+                    self.ui_queue.put(("sr_f9",))
                 prev_f9 = d9
             elif self.selected_turn_id == "dam_boc":
                 prev_f4 = prev_f10 = prev_l = prev_r = prev_minus = prev_plus = False
@@ -2516,6 +2817,18 @@ class MapTurnHubWindow(QMainWindow):
                 self.aud_lead_slider.setValue(int(round(new_lead * 10)))
             elif kind == "aud_f9":
                 self._aud_debug_capture()
+            elif kind == "sr_f4":
+                self.sr_limit_cb.setChecked(not self.sr_limit_cb.isChecked())
+            elif kind == "sr_lead_delta":
+                delta_ms = item[1]
+                w_sr: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+                nn = max(-5.0, min(45.0, round(w_sr.note_latency_ms + delta_ms, 1)))
+                ns = max(-5.0, min(45.0, round(w_sr.space_latency_ms + delta_ms, 1)))
+                self.sr_note_lead_slider.setValue(int(round(nn * 10)))
+                self.sr_space_lead_slider.setValue(int(round(ns * 10)))
+                self._append_log(f"[Speed Rhythm] Bù trễ Nốt={nn:+.1f}ms | SPACE={ns:+.1f}ms")
+            elif kind == "sr_f9":
+                self._sr_debug_capture()
             elif kind == "damboc_f9":
                 self._damboc_debug_capture()
             elif kind == "ccay_f10":
@@ -2575,8 +2888,25 @@ class MapTurnHubWindow(QMainWindow):
                     self.mr_countdown_lbl.setText(txt)
 
         if self.active_running_turn_id is not None:
+            if self.active_running_turn_id == "speed_rhythm":
+                w_sr_live: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+                n_sl = max(-50, min(450, int(round(w_sr_live.note_latency_ms * 10))))
+                s_sl = max(-50, min(450, int(round(w_sr_live.space_latency_ms * 10))))
+                if self.sr_note_lead_slider.value() != n_sl:
+                    self.sr_note_lead_slider.blockSignals(True)
+                    self.sr_note_lead_slider.setValue(n_sl)
+                    self.sr_note_lead_slider.blockSignals(False)
+                    self.sr_note_lead_val.setText(f"{w_sr_live.note_latency_ms:+.1f} ms")
+                if self.sr_space_lead_slider.value() != s_sl:
+                    self.sr_space_lead_slider.blockSignals(True)
+                    self.sr_space_lead_slider.setValue(s_sl)
+                    self.sr_space_lead_slider.blockSignals(False)
+                    self.sr_space_lead_val.setText(f"{w_sr_live.space_latency_ms:+.1f} ms")
+
             w = self.workers[self.active_running_turn_id]
             if not w.is_running:
+                if self.active_running_turn_id == "speed_rhythm":
+                    self._save_turn_params()
                 self.active_running_turn_id = None
                 self._ui_timer.setInterval(100)
                 self._refresh_run_state_ui()
@@ -2594,6 +2924,11 @@ class MapTurnHubWindow(QMainWindow):
             ("[END]", '<span style="color:#f43f5e; font-weight:700;">[END]</span>'),
             ("[DEBUG]", '<span style="color:#c084fc; font-weight:700;">[DEBUG]</span>'),
             ("AUTO AUDITION V3", '<span style="color:#a78bfa; font-weight:700;">AUTO AUDITION V3</span>'),
+            ("[Auto Phòng]", '<span style="color:#38bdf8; font-weight:700;">[Auto Phòng]</span>'),
+            ("[Phòng Nhảy]", '<span style="color:#38bdf8; font-weight:700;">[Phòng Nhảy]</span>'),
+            ("AUTO SPEED RHYTHM V2", '<span style="color:#38bdf8; font-weight:700;">AUTO SPEED RHYTHM V2</span>'),
+            ("[Speed Rhythm]", '<span style="color:#38bdf8; font-weight:700;">[Speed Rhythm]</span>'),
+            ("[Auto-Tune]", '<span style="color:#4ade80; font-weight:700;">[Auto-Tune]</span>'),
             ("AUTO VẮT SỮA BÒ [E]", '<span style="color:#4ade80; font-weight:700;">AUTO VẮT SỮA BÒ [E]</span>'),
             ("AUTO CÂU CÁ V3", '<span style="color:#38bdf8; font-weight:700;">AUTO CÂU CÁ V3</span>'),
             ("AUTO ĐẤM BỐC", '<span style="color:#f472b6; font-weight:700;">AUTO ĐẤM BỐC</span>'),
@@ -2610,12 +2945,6 @@ class MapTurnHubWindow(QMainWindow):
 
     def _append_log(self, msg: str):
         self.log_box.append(self._format_log_html(msg))
-        doc = self.log_box.document()
-        if doc.blockCount() > 220:
-            cursor = self.log_box.textCursor()
-            cursor.movePosition(cursor.MoveOperation.Start)
-            cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.KeepAnchor, 40)
-            cursor.removeSelectedText()
         sb = self.log_box.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -2635,7 +2964,7 @@ class MapTurnHubWindow(QMainWindow):
         w: AuditionTurnWorker = self.workers["audition"]
         w.space_lead_px = lead
         self.aud_lead_val.setText(f"{lead:+.1f} px")
-        self._save_turn_params()
+        self._save_turn_params(immediate=False)
 
     def _on_aud_limit12_toggle(self, enabled: bool):
         w: AuditionTurnWorker = self.workers["audition"]
@@ -2644,12 +2973,101 @@ class MapTurnHubWindow(QMainWindow):
         mode_txt = "BẬT (50% thắng ở >= 12 phím)" if enabled else "TẮT (Thắng 100% mọi cấp)"
         self._append_log(f"[Audition] Chế độ giới hạn 12 phím: {mode_txt}")
 
+    def _on_aud_autoroom_toggle(self, enabled: bool):
+        w: AuditionTurnWorker = self.workers["audition"]
+        w.auto_room = enabled
+        self.aud_room_mode_combo.setEnabled(enabled)
+        self._save_turn_params()
+        if not enabled:
+            self._append_log("[Auto Phòng] Đã TẮT tự vào phòng (chỉ tự nhảy khi vào bài).")
+        elif w.auto_room_mode == "join":
+            self._append_log("[Auto Phòng] Đã BẬT: Tìm vào phòng sẵn (Anesthesia) -> tự nhấn SẴN SÀNG!")
+        else:
+            self._append_log(f"[Phòng Nhảy] Đã BẬT: Tự tạo phòng Anesthesia (đợi {w.auto_room_players} người).")
+
+    def _on_aud_room_mode_change(self, idx: int):
+        w: AuditionTurnWorker = self.workers["audition"]
+        if idx <= 0:
+            w.auto_room_mode = "join"
+            self._save_turn_params()
+            self._append_log("[Auto Phòng] Chế độ: Tìm phòng có sẵn bài ♪ Anesthesia -> THAM GIA -> tự bấm SẴN SÀNG!")
+        else:
+            w.auto_room_mode = "host"
+            w.auto_room_players = max(1, min(5, int(idx)))
+            self._save_turn_params()
+            mode = "Solo - vào bấm Bắt Đầu luôn" if w.auto_room_players == 1 else f"Đợi đủ {w.auto_room_players} người Sẵn Sàng"
+            self._append_log(f"[Phòng Nhảy] Chế độ Tạo phòng mới: {w.auto_room_players} người ({mode})")
+
+    def _aud_capture_room_tpl(self):
+        def _done(region, mon_idx: int):
+            os.makedirs(TPL_ROOM_INFO.parent, exist_ok=True)
+            with create_mss() as sct:
+                shot = sct.grab(region)
+                img = np.array(shot)[:, :, :3]
+                cv2.imwrite(str(TPL_ROOM_INFO), img)
+            if TPL_SONG_INROOM.exists():
+                try:
+                    TPL_SONG_INROOM.unlink()
+                except Exception:
+                    pass
+            w: AuditionTurnWorker = self.workers["audition"]
+            w.reload_room_templates()
+            self._append_log(
+                f"[Auto Phòng] Đã cập nhật mẫu phòng (tpl_room_info.png: {region['width']}x{region['height']}) từ Màn {mon_idx}!"
+            )
+
+        self._open_snipper_all_monitors(
+            "Kéo chọn khung thông tin tên bài hát trong thẻ phòng cần vào (VD: ♪ Anesthesia)",
+            _done,
+        )
+
     def _aud_debug_capture(self):
         w: AuditionTurnWorker = self.workers["audition"]
         if self.active_running_turn_id == "audition":
             w.request_debug_capture()
         else:
             self._append_log("[Audition] Hãy bật Audition (F3) trước khi chụp ảnh Debug.")
+
+    # --- Speed Rhythm V2 ---
+    def _on_sr_note_lead_change(self, int_val: int):
+        ms = round(int_val / 10.0, 1)
+        w: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+        w.note_latency_ms = ms
+        self.sr_note_lead_val.setText(f"{ms:+.1f} ms")
+        self._save_turn_params(immediate=False)
+
+    def _on_sr_space_lead_change(self, int_val: int):
+        ms = round(int_val / 10.0, 1)
+        w: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+        w.space_latency_ms = ms
+        self.sr_space_lead_val.setText(f"{ms:+.1f} ms")
+        self._save_turn_params(immediate=False)
+
+    def _on_sr_autotune_toggle(self, enabled: bool):
+        w: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+        w.auto_tune = enabled
+        self._save_turn_params()
+        txt = "BẬT (Tự đọc chữ PERFECT / RẤT TỐT để tinh chỉnh)" if enabled else "TẮT (Giữ cố định ms hiện tại)"
+        self._append_log(f"[Speed Rhythm] Auto-Tune Perfect: {txt}")
+
+    def _on_sr_limit_toggle(self, enabled: bool):
+        w: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+        w.limit_high_50pct = enabled
+        self._save_turn_params()
+        txt = "BẬT (50% thắng ở >= 11 nốt)" if enabled else "TẮT (Thắng 100% mọi cấp)"
+        self._append_log(f"[Speed Rhythm] Giới hạn 11 nốt: {txt}")
+
+    def _sr_reset_defaults(self):
+        self.sr_note_lead_slider.setValue(140)
+        self.sr_space_lead_slider.setValue(140)
+        self._append_log("[Speed Rhythm] Đã đặt lại bù trễ Nốt & SPACE về mặc định +14.0 ms.")
+
+    def _sr_debug_capture(self):
+        w: SpeedRhythmTurnWorker = self.workers["speed_rhythm"]
+        if self.active_running_turn_id == "speed_rhythm":
+            w.request_debug_capture()
+        else:
+            self._append_log(f"[Speed Rhythm] Hãy bật Speed Rhythm V2 ({self._hk_name}) trước khi chụp ảnh Debug.")
 
     # --- Vắt Sữa Bò ---
     def _vsb_current_monitor(self) -> dict:
@@ -2817,12 +3235,12 @@ class MapTurnHubWindow(QMainWindow):
     def _vsb_on_thresh(self, val: int):
         self.vsb_cfg["threshold"] = round(val / 100.0, 2)
         self.vsb_thresh_lbl.setText(f"{self.vsb_cfg['threshold']:.2f}")
-        save_config(self.vsb_cfg)
+        self._schedule_cfg_save("vsb")
 
     def _vsb_on_cd(self, val: int):
         self.vsb_cfg["cooldown"] = round(val / 10.0, 1)
         self.vsb_cd_lbl.setText(f"{self.vsb_cfg['cooldown']:.1f}s")
-        save_config(self.vsb_cfg)
+        self._schedule_cfg_save("vsb")
 
     def _vsb_save_checks(self):
         self.vsb_cfg["auto_minigame"] = self.vsb_auto_mg_cb.isChecked()
@@ -2879,7 +3297,7 @@ class MapTurnHubWindow(QMainWindow):
         w: CauCaTurnWorker = self.workers["cau_ca"]
         w.wait_between_cycles = round(val / 10.0, 1)
         self.cc_wait_val.setText(f"{w.wait_between_cycles:.1f}s")
-        self._save_turn_params()
+        self._save_turn_params(immediate=False)
 
     # --- Đấm Bốc ---
     def _damboc_debug_capture(self):
@@ -2894,7 +3312,7 @@ class MapTurnHubWindow(QMainWindow):
         w: MoRacTurnWorker = self.workers["mo_rac"]
         w.interval_seconds = round(val / 10.0, 1)
         self.mr_interval_val.setText(f"{w.interval_seconds:.1f}s")
-        self._save_turn_params()
+        self._save_turn_params(immediate=False)
 
     # --- Chặt Cây ---
     def _ccay_current_monitor(self) -> dict:
@@ -3083,12 +3501,12 @@ class MapTurnHubWindow(QMainWindow):
     def _ccay_on_thresh(self, val: int):
         self.ccay_cfg["threshold"] = round(val / 100.0, 2)
         self.ccay_thresh_lbl.setText(f"{self.ccay_cfg['threshold']:.2f}")
-        save_chat_cay_config(self.ccay_cfg)
+        self._schedule_cfg_save("ccay")
 
     def _ccay_on_cd(self, val: int):
         self.ccay_cfg["cooldown"] = round(val / 10.0, 1)
         self.ccay_cd_lbl.setText(f"{self.ccay_cfg['cooldown']:.1f}s")
-        save_chat_cay_config(self.ccay_cfg)
+        self._schedule_cfg_save("ccay")
 
     def _ccay_save_checks(self):
         self.ccay_cfg["once_per_appear"] = self.ccay_once_cb.isChecked()
@@ -3105,13 +3523,13 @@ class MapTurnHubWindow(QMainWindow):
         w: RaXeTurnWorker = self.workers["ra_xe"]
         w.notches_per_roll = max(1, int(val))
         self.rx_notches_val.setText(f"{w.notches_per_roll} nấc")
-        self._save_turn_params()
+        self._save_turn_params(immediate=False)
 
     def _rx_on_pause_change(self, val: int):
         w: RaXeTurnWorker = self.workers["ra_xe"]
         w.pause_between_rolls = round(max(1, int(val)) * 0.05, 2)
         self.rx_pause_val.setText(f"{w.pause_between_rolls:.2f}s")
-        self._save_turn_params()
+        self._save_turn_params(immediate=False)
 
     def _rx_reset_defaults(self):
         self.rx_notches_slider.setValue(15)
@@ -3121,6 +3539,9 @@ class MapTurnHubWindow(QMainWindow):
     # ================= CLEAN SHUTDOWN =================
     def closeEvent(self, event):
         self.app_closing.set()
+        if hasattr(self, "_save_debounce_timer"):
+            self._save_debounce_timer.stop()
+        self._flush_pending_saves()
         self._ui_timer.stop()
         self._stop_active_turn(silent=True)
         try:
