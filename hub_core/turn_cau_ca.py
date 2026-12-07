@@ -208,7 +208,7 @@ class CauCaTurnWorker(BaseTurnWorker):
         completed = False
         while not self.stop_event.is_set():
             sct_img = sct.grab(roi_monitor)
-            frame = np.array(sct_img)[:, :, :3]
+            frame = np.asarray(sct_img)[:, :, :3]
 
             if not is_minigame_active(frame, fish_scale):
                 if time.time() - last_seen_time > 0.8:
@@ -294,7 +294,7 @@ class CauCaTurnWorker(BaseTurnWorker):
                 while time.time() - check_start < self.wait_for_lake_timeout and not self.stop_event.is_set():
                     target_hwnd, _, roi_monitor, fish_scale, _ = self.resolve_targets(sct)
                     sct_img = sct.grab(roi_monitor)
-                    frame = np.array(sct_img)[:, :, :3]
+                    frame = np.asarray(sct_img)[:, :, :3]
                     if is_minigame_active(frame, fish_scale):
                         lake_detected = True
                         break

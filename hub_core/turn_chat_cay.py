@@ -609,7 +609,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
             for _ in range(10):
                 if cancel_ev.is_set():
                     break
-                raw = np.array(sct.grab(bag_region))
+                raw = np.asarray(sct.grab(bag_region))
                 gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
 
                 best_match = None
@@ -633,7 +633,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
                     if cancel_ev.wait(0.35):
                         return
 
-                    verify_raw = np.array(sct.grab(bag_region))
+                    verify_raw = np.asarray(sct.grab(bag_region))
                     verify_gray = cv2.cvtColor(verify_raw, cv2.COLOR_BGRA2GRAY)
                     v_score, v_cx, v_cy = self._match_pos(verify_gray, w_tpl, use_ms)
                     same_spot = (
@@ -703,8 +703,8 @@ class ChatCayTurnWorker(BaseTurnWorker):
             mon_idx, full_screen = get_chat_cay_monitor_and_index(sct, self.cfg)
             roi_e = self.get_roi_e(full_screen, sct)
 
-            full_bgr = np.array(sct.grab(full_screen))[:, :, :3].copy()
-            roi_bgr = np.array(sct.grab(roi_e))[:, :, :3].copy()
+            full_bgr = cv2.cvtColor(np.asarray(sct.grab(full_screen)), cv2.COLOR_BGRA2BGR)
+            roi_bgr = cv2.cvtColor(np.asarray(sct.grab(roi_e)), cv2.COLOR_BGRA2BGR)
 
             # Tính thử điểm khớp E ngay trên tấm ảnh vừa chụp (bằng bộ lọc lõi chữ E chống chói)
             score_e = 0.0
@@ -797,7 +797,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 # BƯỚC 1 (ƯU TIÊN SỐ 1 - ~1.5ms): Quét lõi chữ [E] CHẶT CÂY & BẤM NGAY LẬP TỨC!
                 score_e = 0.0
                 try:
-                    gray_e = cv2.cvtColor(np.array(sct.grab(roi_e)), cv2.COLOR_BGRA2GRAY)
+                    gray_e = cv2.cvtColor(np.asarray(sct.grab(roi_e)), cv2.COLOR_BGRA2GRAY)
                     score_e, _, _, _ = self._match_e_prompt(gray_e, h, fast_accept=max(0.76, threshold))
                 except Exception:
                     pass
@@ -817,7 +817,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
                             "height": int(h * 0.16),
                         }
                         if self.chopping_template_gray is not None:
-                            g_cq = cv2.cvtColor(np.array(sct.grab(roi_chop_quick)), cv2.COLOR_BGRA2GRAY)
+                            g_cq = cv2.cvtColor(np.asarray(sct.grab(roi_chop_quick)), cv2.COLOR_BGRA2GRAY)
                             chop_tpl_q = self._get_scaled_tpl(self.chopping_template_gray, h)
                             sc_q, _, _ = self._match_pos(
                                 g_cq, chop_tpl_q, multi_scale, max_bg_mean=195.0
@@ -863,7 +863,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
                         "height": int(h * 0.50),
                     }
                     try:
-                        gray_bot = cv2.cvtColor(np.array(sct.grab(roi_bottom)), cv2.COLOR_BGRA2GRAY)
+                        gray_bot = cv2.cvtColor(np.asarray(sct.grab(roi_bottom)), cv2.COLOR_BGRA2GRAY)
                         if self.chopping_template_gray is not None:
                             chop_tpl = self._get_scaled_tpl(self.chopping_template_gray, h)
                             score_chop, _, _ = self._match_pos(

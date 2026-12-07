@@ -51,6 +51,10 @@ def _make_wheel_batch(count: int):
     return batch
 
 
+_INPUT_SIZE = ctypes.sizeof(_INPUT)
+_WHEEL_BATCH_CACHE = {n: _make_wheel_batch(n) for n in range(1, 6)}
+
+
 class RaXeTurnWorker(BaseTurnWorker):
     def __init__(
         self,
@@ -65,14 +69,11 @@ class RaXeTurnWorker(BaseTurnWorker):
         self.roll_count: int = 0
 
     def _do_fast_roll_down(self, total_notches: int) -> None:
-        """Thực hiện 1 cú lăn chuột xuống thật nhanh (chia xung 5 nấc / 2ms để FiveM nhận đủ 100%)."""
-        input_size = ctypes.sizeof(_INPUT)
+        """Thực hiện 1 cú lăn chuột xuống thật nhanh (chia xung 5 nấc / 2ms, dùng sẵn buffer pre-allocated)."""
         remaining = max(1, int(total_notches))
-        chunk = 5
         while remaining > 0 and not self.stop_event.is_set():
-            n = min(chunk, remaining)
-            batch = _make_wheel_batch(n)
-            user32.SendInput(n, batch, input_size)
+            n = 5 if remaining >= 5 else remaining
+            user32.SendInput(n, _WHEEL_BATCH_CACHE[n], _INPUT_SIZE)
             remaining -= n
             if remaining > 0:
                 time.sleep(0.002)

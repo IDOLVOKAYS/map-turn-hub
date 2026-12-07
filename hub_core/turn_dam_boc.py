@@ -111,38 +111,46 @@ def mouse_click(x: int, y: int, hwnd: Optional[int] = None) -> bool:
 
 
 def pink_mask(bgr: np.ndarray) -> np.ndarray:
-    """Nhận diện nút UI sáng (hỗ trợ cả giao diện Xanh Mint mới #90E0AE lẫn Hồng tím cũ #FF66FF)."""
-    b = bgr[..., 0].astype(np.int16)
-    g = bgr[..., 1].astype(np.int16)
-    r = bgr[..., 2].astype(np.int16)
-    pink = (r > 170) & (b > 170) & (np.abs(r - b) < 45) & (r - g > 60)
-    mint = (g > 155) & (g - r > 28) & (b > 100) & (g - b >= 5) & (g - b <= 95)
+    """Nhận diện nút UI sáng (hỗ trợ cả Xanh Mint #90E0AE lẫn Hồng tím #FF66FF) bằng uint8 SIMD không cấp phát int16."""
+    b = bgr[..., 0]
+    g = bgr[..., 1]
+    r = bgr[..., 2]
+    pink = (r > 170) & (b > 170) & (cv2.absdiff(r, b) < 45) & (cv2.subtract(r, g) > 60)
+    gb = cv2.subtract(g, b)
+    mint = (g > 155) & (b > 100) & (cv2.subtract(g, r) > 28) & (gb >= 5) & (gb <= 95)
     return pink | mint
 
 
 def bar_mask(bgr: np.ndarray, sy: float = 1.0) -> np.ndarray:
-    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (hỗ trợ cả Xanh Mint lẫn Hồng tím, tự co giãn theo độ phân giải)."""
-    b = bgr[..., 0].astype(np.int16)
-    g = bgr[..., 1].astype(np.int16)
-    r = bgr[..., 2].astype(np.int16)
-    pink_bar = (r > 150) & (b > 150) & (np.abs(r - b) < 60) & (r - g > 35)
-    mint_bar = (g > 135) & (g - r > 20) & (b > 85) & (g >= b) & (g - b <= 110)
+    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (uint8 SIMD, tự co giãn theo độ phân giải)."""
+    b = bgr[..., 0]
+    g = bgr[..., 1]
+    r = bgr[..., 2]
+    pink_bar = (r > 150) & (b > 150) & (cv2.absdiff(r, b) < 60) & (cv2.subtract(r, g) > 35)
+    mint_bar = (g > 135) & (b > 85) & (cv2.subtract(g, r) > 20) & (g >= b) & (cv2.subtract(g, b) <= 110)
     m = (pink_bar | mint_bar).astype(np.uint8)
     kw = max(9, int(round(15 * sy)))
     return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, kw), np.uint8))
 
 
 def analyze_panel(bgr: np.ndarray, min_h: int, sy: float = 1.0):
+    # Pre-check nhanh trên lưới thưa 2x2 (~4x ít điểm ảnh hơn) khi chưa mở bảng Bao Đấm
+    sub_m = pink_mask(bgr[::2, ::2])
+    approx_px = int(np.count_nonzero(sub_m)) * 4
+    if approx_px < min_h * 2:
+        return ("none", approx_px)
+
     m = pink_mask(bgr).astype(np.uint8)
+    pink_px = int(cv2.countNonZero(m))
+    if pink_px < min_h * 2:
+        return ("none", pink_px)
     _, _, st, _ = cv2.connectedComponentsWithStats(m)
     big, thin = [], []
     for x, y, w, h, area in st[1:]:
         if h >= min_h and area >= 0.6 * w * h:
             big.append((x, y, w, h, w / h))
-    _, _, st2, _ = cv2.connectedComponentsWithStats(bar_mask(bgr, sy))
-    for x, y, w, h, area in st2[1:]:
-        if h <= max(4, min_h // 6) and w >= min_h * 3:
-            thin.append((x, y, w, h))
+    if not big:
+        return ("none", pink_px)
 
     for x, y, w, h, asp in big:
         if asp >= 6.0:
@@ -150,6 +158,12 @@ def analyze_panel(bgr: np.ndarray, min_h: int, sy: float = 1.0):
     for x, y, w, h, asp in big:
         if 3.4 <= asp < 6.0:
             return ("continue", (int(x + w // 2), int(y + h // 2)))
+
+    _, _, st2, _ = cv2.connectedComponentsWithStats(bar_mask(bgr, sy))
+    for x, y, w, h, area in st2[1:]:
+        if h <= max(4, min_h // 6) and w >= min_h * 3:
+            thin.append((x, y, w, h))
+
     for x, y, w, h, asp in big:
         if 1.8 <= asp < 3.4:
             bars = [t for t in thin if t[1] < y and y - t[1] < h * 2.5 and t[2] > w * 1.5]
@@ -159,7 +173,7 @@ def analyze_panel(bgr: np.ndarray, min_h: int, sy: float = 1.0):
             center = bx + bw / 2
             key = "q" if (x + w / 2) < center else "d"
             return ("play", key, (int(bx), int(y), int(bx + bw), int(y + h)))
-    return ("none",)
+    return ("none", pink_px)
 
 
 def lit_side(bgr_row: np.ndarray):
@@ -298,8 +312,8 @@ class DamBocTurnWorker(BaseTurnWorker):
 
                 if now - last_status > 1.5 and res[0] == "none":
                     last_status = now
-                    pink_px = int(pink_mask(bgr).sum())
-                    bright = int(bgr.mean())
+                    pink_px = int(res[1]) if len(res) > 1 else 0
+                    bright = int(bgr[::8, ::8].mean())
                     warn = " (ẢNH ĐEN: chọn Borderless!)" if bright < 5 else ""
                     self.on_status(
                         f"Đang tìm nút Bao Đấm...{warn}",

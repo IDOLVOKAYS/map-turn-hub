@@ -52,6 +52,10 @@ from .win32_utils import (
 )
 
 
+_TURN_ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_UI_PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}
+
+
 def _new_icon_pixmap(size: int = 24) -> tuple[QPixmap, QPainter]:
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
@@ -61,7 +65,11 @@ def _new_icon_pixmap(size: int = 24) -> tuple[QPixmap, QPainter]:
 
 
 def make_turn_icon(turn_id: str, color: str = "#ffffff", size: int = 22) -> QIcon:
-    """Draw crisp anti-aliased vector icons for each turn."""
+    """Draw crisp anti-aliased vector icons for each turn (cached O(1))."""
+    ckey = (turn_id, color, int(size))
+    cached = _TURN_ICON_CACHE.get(ckey)
+    if cached is not None:
+        return cached
     pm, p = _new_icon_pixmap(size)
     c = QColor(color)
     s = float(size)
@@ -163,6 +171,20 @@ def make_turn_icon(turn_id: str, color: str = "#ffffff", size: int = 22) -> QIco
         p.drawLine(QPointF(s * 0.50, s * 0.70), QPointF(s * 0.50, s * 0.89))
         p.drawLine(QPointF(s * 0.36, s * 0.89), QPointF(s * 0.64, s * 0.89))
 
+    elif turn_id == "speed_rhythm":
+        track_c = QColor(c)
+        track_c.setAlpha(155)
+        p.setPen(QPen(track_c, s * 0.065, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for ry in (0.28, 0.50, 0.72):
+            p.drawLine(QPointF(s * 0.12, s * ry), QPointF(s * 0.88, s * ry))
+        p.setPen(QPen(c, s * 0.11, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(s * 0.44, s * 0.14), QPointF(s * 0.44, s * 0.86))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        p.drawEllipse(QPointF(s * 0.24, s * 0.28), s * 0.085, s * 0.085)
+        p.drawEllipse(QPointF(s * 0.66, s * 0.50), s * 0.095, s * 0.095)
+        p.drawEllipse(QPointF(s * 0.80, s * 0.72), s * 0.085, s * 0.085)
+
     elif turn_id == "ra_xe":
         # Crisp sports car silhouette with dual wheels for Rã Xe Max
         pen = QPen(c, s * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
@@ -184,11 +206,19 @@ def make_turn_icon(turn_id: str, color: str = "#ffffff", size: int = 22) -> QIco
         p.drawEllipse(QPointF(s * 0.71, s * 0.67), s * 0.12, s * 0.12)
 
     p.end()
-    return QIcon(pm)
+    ico = QIcon(pm)
+    if len(_TURN_ICON_CACHE) > 256:
+        _TURN_ICON_CACHE.clear()
+    _TURN_ICON_CACHE[ckey] = ico
+    return ico
 
 
 def make_ui_pixmap(kind: str, color: str = "#ffffff", size: int = 20) -> QPixmap:
-    """Draw small crisp UI icons (gear, bolt, target, crown, info, list, trash, doc, app)."""
+    """Draw small crisp UI icons (gear, bolt, target, crown, info, list, trash, doc, camera, app) with O(1) cache."""
+    ckey = (kind, color, int(size))
+    cached = _UI_PIXMAP_CACHE.get(ckey)
+    if cached is not None:
+        return cached
     pm, p = _new_icon_pixmap(size)
     c = QColor(color)
     s = float(size)
@@ -277,6 +307,15 @@ def make_ui_pixmap(kind: str, color: str = "#ffffff", size: int = 20) -> QPixmap
         p.drawLine(QPointF(s * 0.34, s * 0.54), QPointF(s * 0.66, s * 0.54))
         p.drawLine(QPointF(s * 0.34, s * 0.70), QPointF(s * 0.54, s * 0.70))
 
+    elif kind == "camera":
+        pen = QPen(c, s * 0.09, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawRoundedRect(QRectF(s * 0.12, s * 0.28, s * 0.76, s * 0.54), s * 0.10, s * 0.10)
+        p.drawLine(QPointF(s * 0.34, s * 0.28), QPointF(s * 0.40, s * 0.17))
+        p.drawLine(QPointF(s * 0.40, s * 0.17), QPointF(s * 0.60, s * 0.17))
+        p.drawLine(QPointF(s * 0.60, s * 0.17), QPointF(s * 0.66, s * 0.28))
+        p.drawEllipse(QPointF(s * 0.50, s * 0.55), s * 0.15, s * 0.15)
+
     elif kind == "app":
         grad = QLinearGradient(0, 0, s, s)
         grad.setColorAt(0.0, QColor("#38bdf8"))
@@ -286,6 +325,9 @@ def make_ui_pixmap(kind: str, color: str = "#ffffff", size: int = 20) -> QPixmap
         p.drawRoundedRect(QRectF(s * 0.14, s * 0.14, s * 0.72, s * 0.72), s * 0.18, s * 0.18)
 
     p.end()
+    if len(_UI_PIXMAP_CACHE) > 256:
+        _UI_PIXMAP_CACHE.clear()
+    _UI_PIXMAP_CACHE[ckey] = pm
     return pm
 
 
@@ -650,8 +692,8 @@ class CyberNavButton(QPushButton):
 
     def set_ui_scale(self, scale: float) -> None:
         self._scale = scale
-        self._icon_sz = max(14, int(round(19 * scale)))
-        self.setFixedHeight(max(27, int(round(39 * scale))))
+        self._icon_sz = max(13, int(round(18 * scale)))
+        self.setFixedHeight(max(24, int(round(35 * scale))))
         self._rebuild_icons()
         self.update()
 

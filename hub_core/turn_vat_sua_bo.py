@@ -572,8 +572,8 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
             roi_e = self.get_roi_e(monitor, sct)
             mg_reg = self.get_mg_region(monitor, sct)
 
-            full_bgr = np.array(sct.grab(monitor))[:, :, :3].copy()
-            roi_bgr = np.array(sct.grab(roi_e))[:, :, :3].copy()
+            full_bgr = cv2.cvtColor(np.asarray(sct.grab(monitor)), cv2.COLOR_BGRA2BGR)
+            roi_bgr = cv2.cvtColor(np.asarray(sct.grab(roi_e)), cv2.COLOR_BGRA2BGR)
 
             score_e = 0.0
             cx = cy = tw = th = 0
@@ -660,7 +660,7 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                 return
 
             try:
-                bgr = np.array(sct.grab(mg_region))[:, :, :3]
+                bgr = np.asarray(sct.grab(mg_region))[:, :, :3]
                 res = detect_minigame(bgr, screen_h)
             except Exception:
                 res = None
@@ -752,7 +752,7 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                 # 1) LUÔN KIỂM TRA MINIGAME TRƯỚC TIÊN (bắt ngay lập tức mọi vòng tròn mà không chặn quét E 15s, không bao giờ bấm nhầm E khi đang giải)
                 if auto_mg:
                     try:
-                        mg_bgr = np.array(sct.grab(mg_region))[:, :, :3]
+                        mg_bgr = np.asarray(sct.grab(mg_region))[:, :, :3]
                         if detect_minigame(mg_bgr, screen_h) is not None:
                             self._run_minigame_phase(sct, mg_region, screen_h, already_active=True)
                             was_visible = False
@@ -766,7 +766,7 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                 # 2) Quét bảng [E] VẮT SỮA BÒ (có lọc chống nhiễu 2 frame hit_streak & 3 frame miss_count giống hệt app.py để không bấm đúp E gây hủy thao tác!)
                 score = 0.0
                 try:
-                    bgr_e = np.array(sct.grab(roi_e))[:, :, :3]
+                    bgr_e = np.asarray(sct.grab(roi_e))[:, :, :3]
                     gray_e = cv2.cvtColor(bgr_e, cv2.COLOR_BGR2GRAY)
                     score, _, _, _ = self._match_e_prompt(bgr_e, gray_e, screen_h)
                 except Exception:
