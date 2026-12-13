@@ -209,6 +209,31 @@ def _scaled_press_tpl(tpl: np.ndarray, ratio: float) -> np.ndarray:
     return resized
 
 
+def _extract_glyph_score(lbin: np.ndarray, min_area: int) -> tuple[Optional[str], float]:
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(lbin)
+    valid = [i for i in range(1, num_labels) if stats[i, cv2.CC_STAT_AREA] >= min_area]
+    if not valid:
+        return None, -1.0
+
+    gx1 = min(stats[i, cv2.CC_STAT_LEFT] for i in valid)
+    gy1 = min(stats[i, cv2.CC_STAT_TOP] for i in valid)
+    gx2 = max(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH] for i in valid)
+    gy2 = max(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT] for i in valid)
+    glyph = lbin[gy1:gy2, gx1:gx2]
+    if glyph.shape[0] < 5 or glyph.shape[1] < 3:
+        return None, -1.0
+
+    g_24 = cv2.resize(glyph, (24, 24), interpolation=cv2.INTER_AREA)
+
+    best_ch, best_s = None, -1.0
+    for ch, variants in GLYPH_TEMPLATES.items():
+        for tpl_24 in variants:
+            s = float(cv2.matchTemplate(g_24, tpl_24, cv2.TM_CCOEFF_NORMED)[0][0])
+            if s > best_s:
+                best_s, best_ch = s, ch
+    return best_ch, best_s
+
+
 def _recognize_key(gray: np.ndarray, cx: float, cy: float, R: float) -> Optional[str]:
     half_w = max(10, int(round(0.25 * R)))
     half_h = max(9, int(round(0.18 * R)))
@@ -220,29 +245,25 @@ def _recognize_key(gray: np.ndarray, cx: float, cy: float, R: float) -> Optional
         return None
 
     roi = gray[y1:y2, x1:x2]
-    _, lbin = cv2.threshold(roi, 165, 255, cv2.THRESH_BINARY)
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(lbin)
     min_area = max(5, int(12 * ((R / 95.0) ** 2)))
-    valid = [i for i in range(1, num_labels) if stats[i, cv2.CC_STAT_AREA] >= min_area]
-    if not valid:
-        return None
 
-    gx1 = min(stats[i, cv2.CC_STAT_LEFT] for i in valid)
-    gy1 = min(stats[i, cv2.CC_STAT_TOP] for i in valid)
-    gx2 = max(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH] for i in valid)
-    gy2 = max(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT] for i in valid)
-    glyph = lbin[gy1:gy2, gx1:gx2]
-    if glyph.shape[0] < 5 or glyph.shape[1] < 3:
-        return None
+    # Ưu tiên ngưỡng chuẩn 165; nếu nền tâm sáng màu hoặc Reshade tối làm điểm khớp < 0.70 thì thử thêm Otsu & 142
+    _, lbin1 = cv2.threshold(roi, 165, 255, cv2.THRESH_BINARY)
+    best_ch, best_s = _extract_glyph_score(lbin1, min_area)
+    if best_s >= 0.70:
+        return best_ch
 
-    g_24 = cv2.resize(glyph, (24, 24), interpolation=cv2.INTER_AREA)
+    _, lbin_otsu = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    ch_o, s_o = _extract_glyph_score(lbin_otsu, min_area)
+    if s_o > best_s:
+        best_ch, best_s = ch_o, s_o
 
-    best_ch, best_s = None, -1.0
-    for ch, variants in GLYPH_TEMPLATES.items():
-        for tpl_24 in variants:
-            s = float(cv2.matchTemplate(g_24, tpl_24, cv2.TM_CCOEFF_NORMED)[0][0])
-            if s > best_s:
-                best_s, best_ch = s, ch
+    if best_s < 0.65:
+        _, lbin_lo = cv2.threshold(roi, 142, 255, cv2.THRESH_BINARY)
+        ch_l, s_l = _extract_glyph_score(lbin_lo, min_area)
+        if s_l > best_s:
+            best_ch, best_s = ch_l, s_l
+
     return best_ch if best_s >= 0.45 else None
 
 
@@ -285,38 +306,49 @@ def detect_minigame(bgr: np.ndarray, screen_h: int = 1080) -> Optional[dict]:
 
     # ── 1. Anchor exact circle center (cx, cy) & glyph center via static PRESS template ──
     cx = cy = glyph_cy = R = None
-    if PRESS_TEMPLATE is not None:
-        pt1 = _scaled_press_tpl(PRESS_TEMPLATE, ratio)
-        ph, pw = pt1.shape
+    for tpl_p, thr_p, dy_c, dy_g in (
+        (PRESS_TEMPLATE, 0.66, 11.0, 16.0),
+        (PRESS_TEMPLATE_V2, 0.63, 15.5, 20.5),
+    ):
+        if cx is not None or tpl_p is None:
+            continue
+        pt = _scaled_press_tpl(tpl_p, ratio)
+        ph, pw = pt.shape
         if gh >= ph + 20 and gw >= pw + 20:
-            res = cv2.matchTemplate(gray, pt1, cv2.TM_CCOEFF_NORMED)
+            res = cv2.matchTemplate(gray, pt, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            if max_val >= 0.68:
+            used_r = ratio
+            # Bù lệch tỉ lệ nhẹ khi chơi Windowed có thanh tiêu đề (VD 1920x1017 nhưng HUD game vẫn vẽ chuẩn 1.0x)
+            if 0.46 <= max_val < thr_p:
+                for alt_r in (round(ratio * 0.93, 3), round(ratio * 1.07, 3)):
+                    pt_a = _scaled_press_tpl(tpl_p, alt_r)
+                    pha, pwa = pt_a.shape
+                    if gh >= pha + 16 and gw >= pwa + 16:
+                        _, v_a, _, l_a = cv2.minMaxLoc(cv2.matchTemplate(gray, pt_a, cv2.TM_CCOEFF_NORMED))
+                        if v_a > max_val:
+                            max_val, max_loc, pw, used_r = v_a, l_a, pwa, alt_r
+            if max_val >= thr_p:
                 cx = float(max_loc[0] + pw / 2.0)
-                cy = float(max_loc[1] - 11.0 * ratio)
-                glyph_cy = float(max_loc[1] - 16.0 * ratio)
-                R = 95.0 * ratio
-
-    if cx is None and PRESS_TEMPLATE_V2 is not None:
-        pt2 = _scaled_press_tpl(PRESS_TEMPLATE_V2, ratio)
-        ph2, pw2 = pt2.shape
-        if gh >= ph2 + 20 and gw >= pw2 + 20:
-            res2 = cv2.matchTemplate(gray, pt2, cv2.TM_CCOEFF_NORMED)
-            _, val2, _, loc2 = cv2.minMaxLoc(res2)
-            if val2 >= 0.65:
-                cx = float(loc2[0] + pw2 / 2.0)
-                cy = float(loc2[1] - 15.5 * ratio)
-                glyph_cy = float(loc2[1] - 20.5 * ratio)
-                R = 95.0 * ratio
+                cy = float(max_loc[1] - dy_c * used_r)
+                glyph_cy = float(max_loc[1] - dy_g * used_r)
+                R = 95.0 * used_r
+                ratio = used_r
 
     if cx is None or cy is None or glyph_cy is None or R is None:
         return None
 
     # ── 2. Multi-color target arc in ring [0.80*R, 1.08*R] ──
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    pad = int(np.ceil(1.08 * R)) + 1
+    left, top = max(0, int(cx) - pad), max(0, int(cy) - pad)
+    right, bottom = min(gw, int(cx) + pad + 1), min(gh, int(cy) + pad + 1)
+    if left >= right or top >= bottom:
+        return None
+    ring_bgr = bgr[top:bottom, left:right]
+    ring_x, ring_y = cx - left, cy - top
+    hsv = cv2.cvtColor(ring_bgr, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    Y_i, X_i = np.ogrid[: bgr.shape[0], : bgr.shape[1]]
-    dist_map = np.sqrt((X_i - cx) ** 2 + (Y_i - cy) ** 2)
+    Y_i, X_i = np.ogrid[: ring_bgr.shape[0], : ring_bgr.shape[1]]
+    dist_map = np.sqrt((X_i - ring_x) ** 2 + (Y_i - ring_y) ** 2)
     ring_mask = (dist_map >= 0.80 * R) & (dist_map <= 1.08 * R)
 
     arc_found: Optional[tuple[float, float, int]] = None
@@ -334,21 +366,23 @@ def detect_minigame(bgr: np.ndarray, screen_h: int = 1080) -> Optional[dict]:
             min_s = 115 if 95.0 <= c_hue <= 130.0 else 55
             min_v = 145 if 12.0 <= c_hue <= 42.0 else 120
             dyn_mask = (h_diff <= 15.0) & (S >= min_s) & (V >= min_v) & ring_mask
-            arc_found = _extract_best_arc(dyn_mask, cx, cy, ratio)
+            arc_found = _extract_best_arc(dyn_mask, ring_x, ring_y, ratio)
             if arc_found is not None:
                 arc_color = f"hue:{c_hue:.0f}"
 
-    # 2b. Fallback explicit color masks (if center disk is neutral dark grey/black)
+    # 2b. Fallback explicit color masks covering 100% of the 0..180 HSV wheel (if center disk is neutral dark grey/black)
     if arc_found is None:
         candidates = (
-            ("green",   (H >= 42) & (H <= 95) & (S >= 85) & (V >= 130) & ring_mask),
+            ("green",   (H >= 39) & (H <= 95) & (S >= 80) & (V >= 125) & ring_mask),
             ("magenta", ((H >= 145) | (H <= 6)) & (S >= 45) & (V >= 120) & ring_mask),
-            ("cyan",    (H >= 85) & (H <= 105) & (S >= 120) & (V >= 165) & ring_mask),
-            ("yellow",  (H >= 10) & (H <= 38) & (S >= 130) & (V >= 175) & ring_mask),
-            ("purple",  (H >= 125) & (H < 145) & (S >= 85) & (V >= 135) & ring_mask),
+            ("cyan",    (H >= 85) & (H <= 105) & (S >= 115) & (V >= 155) & ring_mask),
+            ("blue",    (H >= 102) & (H <= 126) & (S >= 105) & (V >= 140) & ring_mask),
+            ("yellow",  (H >= 14) & (H <= 39) & (S >= 120) & (V >= 165) & ring_mask),
+            ("orange",  (H >= 5) & (H <= 20) & (S >= 115) & (V >= 145) & ring_mask),
+            ("purple",  (H >= 125) & (H < 145) & (S >= 80) & (V >= 130) & ring_mask),
         )
         for cname, cmask in candidates:
-            cand = _extract_best_arc(cmask, cx, cy, ratio)
+            cand = _extract_best_arc(cmask, ring_x, ring_y, ratio)
             if cand is not None and (arc_found is None or cand[2] > arc_found[2]):
                 arc_found = cand
                 arc_color = cname
@@ -358,15 +392,20 @@ def detect_minigame(bgr: np.ndarray, screen_h: int = 1080) -> Optional[dict]:
     arc_cx, arc_half, _ = arc_found
 
     # ── 3. Pure-white needle via 360 radial rays [0.52*R, 0.98*R] ──
-    min_bgr = bgr.min(axis=2).astype(np.float32)
-    white_score = min_bgr - 2.0 * S.astype(np.float32)
     rs = np.linspace(0.52 * R, 0.98 * R, 18)
-    r_xs = np.clip((cx + np.outer(_RAY_COS, rs)).astype(int), 0, gw - 1)
-    r_ys = np.clip((cy + np.outer(_RAY_SIN, rs)).astype(int), 0, gh - 1)
-    ray_scores = white_score[r_ys, r_xs].mean(axis=1)
-    if float(ray_scores.max()) < float(np.median(ray_scores)) + 40.0:
+    r_xs = np.clip((cx + np.outer(_RAY_COS, rs)).astype(int), 0, gw - 1) - left
+    r_ys = np.clip((cy + np.outer(_RAY_SIN, rs)).astype(int), 0, gh - 1) - top
+    min_bgr = ring_bgr[r_ys, r_xs, :3].min(axis=2).astype(np.float32)
+    ray_scores = (min_bgr - 2.0 * S[r_ys, r_xs].astype(np.float32)).mean(axis=1)
+    if float(ray_scores.max()) < float(np.median(ray_scores)) + 36.0:
         return None
-    a_needle = float(_RAY_ANGLES[int(np.argmax(ray_scores))])
+    pk = int(np.argmax(ray_scores))
+    v_l = float(ray_scores[(pk - 1) % 360])
+    v_m = float(ray_scores[pk])
+    v_r = float(ray_scores[(pk + 1) % 360])
+    denom = v_l - 2.0 * v_m + v_r
+    sub_deg = max(-0.5, min(0.5, 0.5 * (v_l - v_r) / denom)) if abs(denom) > 1e-5 else 0.0
+    a_needle = float((_RAY_ANGLES[pk] + sub_deg) % 360.0)
 
     # ── 4. Recognize key (W/A/S/D) above PRESS inside center disk ──
     key = _recognize_key(gray, cx, glyph_cy, R)
@@ -537,18 +576,29 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                 best = float(max_val)
                 best_box = (x0, y0, tw, th)
 
+        thr_cfg = float(self.cfg.get("threshold", 0.70))
         if use_ms and best < 0.78:
-            for sc in (0.75, 0.85, 1.15, 1.30):
-                nw, nh = int(tw * sc), int(th * sc)
-                if nw < 10 or nh < 10 or nh > sh or nw > sw:
-                    continue
-                resized = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
-                res = cv2.matchTemplate(screen_gray, resized, cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, max_loc = cv2.minMaxLoc(res)
-                sx0, sy0 = max_loc
-                if float(screen_gray[sy0 : sy0 + nh, sx0 : sx0 + nw].mean()) <= 185.0 and max_val > best:
-                    best = float(max_val)
-                    best_box = (sx0, sy0, nw, nh)
+            extra_scales: tuple[float, ...] = (0.75, 0.85, 0.93, 1.07, 1.15, 1.30)
+        elif 0.42 <= best < thr_cfg:
+            # Tự bù sai số tỉ lệ ±7% khi chơi Windowed mà không tốn CPU lúc bình thường
+            extra_scales = (0.93, 1.07)
+        else:
+            extra_scales = ()
+
+        for sc in extra_scales:
+            nw, nh = int(round(tw * sc)), int(round(th * sc))
+            if nw < 10 or nh < 10 or nh > sh or nw > sw:
+                continue
+            resized = self._scale_cache.get((id(tpl), sc))
+            if resized is None:
+                resized = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR)
+                self._scale_cache[(id(tpl), sc)] = resized
+            res = cv2.matchTemplate(screen_gray, resized, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            sx0, sy0 = max_loc
+            if float(screen_gray[sy0 : sy0 + nh, sx0 : sx0 + nw].mean()) <= 185.0 and max_val > best:
+                best = float(max_val)
+                best_box = (sx0, sy0, nw, nh)
 
         if best_box is None:
             return 0.0, 0, 0, (0, 0)
@@ -638,14 +688,9 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
     def _emit_status(self, text: str, color: str, score_str: str = "--") -> None:
         self.on_status(text, color, f"Độ khớp: {score_str}  |  E: {self.press_count}  |  Minigame: {self.minigame_count}")
 
-    def _run_minigame_phase(self, sct, mg_region: dict, screen_h: int, already_active: bool = False) -> None:
+    def _run_minigame_phase(self, sct, mg_region: dict, screen_h: int, first_detection: Optional[dict]) -> None:
         """Giải vòng tròn Minigame WASD tốc độ cao (125 FPS) giống hệt bản auto_vat_sua_bo/app.py."""
-        wait_deadline = time.perf_counter() + float(self.cfg.get("minigame_wait_timeout", 15.0))
-        if not already_active:
-            self._emit_status("Đang chờ thanh & minigame...", "#3498db")
-
-        active = already_active
-        last_seen_mg = time.perf_counter() if already_active else 0.0
+        last_seen_mg = time.perf_counter()
         last_key_press = 0.0
         prev_angle = None
         prev_time = 0.0
@@ -654,19 +699,19 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
 
         while not self.stop_event.is_set():
             now = time.perf_counter()
-            if not active and now > wait_deadline:
-                return
-            if active and (now - last_seen_mg) > 0.9:
+            if (now - last_seen_mg) > 0.9:
                 return
 
-            try:
-                bgr = np.asarray(sct.grab(mg_region))[:, :, :3]
-                res = detect_minigame(bgr, screen_h)
-            except Exception:
-                res = None
+            if first_detection is not None:
+                res = first_detection
+                first_detection = None
+            else:
+                try:
+                    res = detect_minigame(np.asarray(sct.grab(mg_region)), screen_h)
+                except Exception:
+                    res = None
 
             if res is not None:
-                active = True
                 last_seen_mg = now
                 a_needle = res["needle"]
                 arc_cx = res["arc_cx"]
@@ -702,7 +747,7 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
 
                 if (in_arc_now or in_arc_pred) and best_key and (now - last_key_press >= 0.30):
                     can_press, _ = is_safe_to_press_key(my_hwnd)
-                    if can_press:
+                    if can_press and not self.stop_event.is_set():
                         send_game_key(best_key)
                         last_key_press = now
                         self.minigame_count += 1
@@ -722,7 +767,7 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                         "#e056fd",
                     )
 
-            self.stop_event.wait(0.008 if active else 0.03)
+            self.stop_event.wait(0.008)
 
     def _run(self) -> None:
         self.on_log("[Vắt Sữa Bò] Bắt đầu Auto Vắt Sữa Bò (Đa màu + 8 glyph thật + chống hủy thao tác)...")
@@ -752,16 +797,16 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                 # 1) LUÔN KIỂM TRA MINIGAME TRƯỚC TIÊN (bắt ngay lập tức mọi vòng tròn mà không chặn quét E 15s, không bao giờ bấm nhầm E khi đang giải)
                 if auto_mg:
                     try:
-                        mg_bgr = np.asarray(sct.grab(mg_region))[:, :, :3]
-                        if detect_minigame(mg_bgr, screen_h) is not None:
-                            self._run_minigame_phase(sct, mg_region, screen_h, already_active=True)
-                            was_visible = False
-                            hit_streak = 0
-                            miss_count = 0
-                            last_press_time = time.perf_counter()
-                            continue
+                        detection = detect_minigame(np.asarray(sct.grab(mg_region)), screen_h)
                     except Exception:
-                        pass
+                        detection = None
+                    if detection is not None:
+                        self._run_minigame_phase(sct, mg_region, screen_h, detection)
+                        was_visible = False
+                        hit_streak = 0
+                        miss_count = 0
+                        last_press_time = time.perf_counter()
+                        continue
 
                 # 2) Quét bảng [E] VẮT SỮA BÒ (có lọc chống nhiễu 2 frame hit_streak & 3 frame miss_count giống hệt app.py để không bấm đúp E gây hủy thao tác!)
                 score = 0.0
@@ -775,7 +820,8 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                 now = time.perf_counter()
                 if score >= threshold:
                     can_press, paused_outside = is_safe_to_press_key(my_hwnd)
-                    if not can_press:
+                    if not can_press or self.stop_event.is_set():
+                        hit_streak = 0
                         if paused_outside:
                             self._emit_status("Tạm nhường phím (Đang ở ngoài FiveM)...", "#fbbf24", f"{score:.2f}")
                     else:
@@ -789,10 +835,9 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
                                 else (now - last_press_time >= cooldown)
                             )
                         )
-                        if hit_streak >= 2:
-                            was_visible = True
                         if should_press:
                             send_game_key("e")
+                            was_visible = True
                             last_press_time = now
                             self.press_count += 1
                             self.on_log(f"[Vắt Sữa] Đã ấn E lần #{self.press_count} (khớp {score:.2f}) -> chờ minigame...")

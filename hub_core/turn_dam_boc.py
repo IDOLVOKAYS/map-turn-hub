@@ -65,7 +65,7 @@ def _send(inp: INPUT) -> int:
 
 def key_tap(key: str, hold: float = 0.025, hwnd: Optional[int] = None) -> bool:
     if hwnd and user32.GetForegroundWindow() != hwnd:
-        force_activate_window(hwnd, wait_sec=0.02)
+        return False
     sc = SCAN[key]
     down = INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, sc, 0x0008, 0, None)))
     up = INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(0, sc, 0x0008 | 0x0002, 0, None)))
@@ -75,9 +75,10 @@ def key_tap(key: str, hold: float = 0.025, hwnd: Optional[int] = None) -> bool:
     if sent_d == 0 or sent_u == 0:
         # Fallback to pydirectinput if raw SendInput returned 0
         try:
-            pydirectinput.keyDown(key, _pause=False)
+            fallback_down = pydirectinput.keyDown(key, _pause=False)
             time.sleep(hold)
-            pydirectinput.keyUp(key, _pause=False)
+            fallback_up = pydirectinput.keyUp(key, _pause=False)
+            return bool(fallback_down and fallback_up)
         except Exception:
             pass
         return False
@@ -98,7 +99,7 @@ def _move_abs(x: int, y: int) -> None:
 
 def mouse_click(x: int, y: int, hwnd: Optional[int] = None) -> bool:
     if hwnd and user32.GetForegroundWindow() != hwnd:
-        force_activate_window(hwnd, wait_sec=0.04)
+        return False
     _move_abs(x - 3, y)
     time.sleep(0.04)
     _move_abs(x, y)
@@ -111,23 +112,23 @@ def mouse_click(x: int, y: int, hwnd: Optional[int] = None) -> bool:
 
 
 def pink_mask(bgr: np.ndarray) -> np.ndarray:
-    """Nhận diện nút UI sáng (hỗ trợ cả Xanh Mint #90E0AE lẫn Hồng tím #FF66FF) bằng uint8 SIMD không cấp phát int16."""
+    """Nhận diện nút UI sáng (Xanh Mint/Cyan-Mint #90E0AE & Hồng/Tím Neon #FF66FF, bền vững cả khi bật Reshade/NVE)."""
     b = bgr[..., 0]
     g = bgr[..., 1]
     r = bgr[..., 2]
-    pink = (r > 170) & (b > 170) & (cv2.absdiff(r, b) < 45) & (cv2.subtract(r, g) > 60)
+    pink = (r > 158) & (b > 152) & (cv2.absdiff(r, b) < 56) & (cv2.subtract(r, g) > 48)
     gb = cv2.subtract(g, b)
-    mint = (g > 155) & (b > 100) & (cv2.subtract(g, r) > 28) & (gb >= 5) & (gb <= 95)
+    mint = (g > 142) & (b > 92) & (cv2.subtract(g, r) > 22) & (g >= b) & (gb <= 105)
     return pink | mint
 
 
 def bar_mask(bgr: np.ndarray, sy: float = 1.0) -> np.ndarray:
-    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (uint8 SIMD, tự co giãn theo độ phân giải)."""
+    """Thanh năng lượng/tiến độ mảnh phía trên ô Q/D (uint8 SIMD, tự co giãn theo độ phân giải & shader)."""
     b = bgr[..., 0]
     g = bgr[..., 1]
     r = bgr[..., 2]
-    pink_bar = (r > 150) & (b > 150) & (cv2.absdiff(r, b) < 60) & (cv2.subtract(r, g) > 35)
-    mint_bar = (g > 135) & (b > 85) & (cv2.subtract(g, r) > 20) & (g >= b) & (cv2.subtract(g, b) <= 110)
+    pink_bar = (r > 142) & (b > 140) & (cv2.absdiff(r, b) < 65) & (cv2.subtract(r, g) > 32)
+    mint_bar = (g > 128) & (b > 80) & (cv2.subtract(g, r) > 18) & (g >= b) & (cv2.subtract(g, b) <= 115)
     m = (pink_bar | mint_bar).astype(np.uint8)
     kw = max(9, int(round(15 * sy)))
     return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, kw), np.uint8))
@@ -159,31 +160,38 @@ def analyze_panel(bgr: np.ndarray, min_h: int, sy: float = 1.0):
         if 3.4 <= asp < 6.0:
             return ("continue", (int(x + w // 2), int(y + h // 2)))
 
+    play_candidates = [box for box in big if 1.8 <= box[4] < 3.4]
+    if not play_candidates:
+        return ("none", pink_px)
     _, _, st2, _ = cv2.connectedComponentsWithStats(bar_mask(bgr, sy))
     for x, y, w, h, area in st2[1:]:
         if h <= max(4, min_h // 6) and w >= min_h * 3:
             thin.append((x, y, w, h))
 
-    for x, y, w, h, asp in big:
-        if 1.8 <= asp < 3.4:
-            bars = [t for t in thin if t[1] < y and y - t[1] < h * 2.5 and t[2] > w * 1.5]
-            if not bars:
-                continue
-            bx, _, bw, _ = max(bars, key=lambda t: t[2])
-            center = bx + bw / 2
-            key = "q" if (x + w / 2) < center else "d"
-            return ("play", key, (int(bx), int(y), int(bx + bw), int(y + h)))
+    for x, y, w, h, _asp in play_candidates:
+        bars = [t for t in thin if t[1] < y and y - t[1] < h * 2.5 and t[2] > w * 1.5]
+        if not bars:
+            continue
+        bx, _, bw, _ = max(bars, key=lambda t: t[2])
+        center = bx + bw / 2
+        key = "q" if (x + w / 2) < center else "d"
+        return ("play", key, (int(bx), int(y), int(bx + bw), int(y + h)))
     return ("none", pink_px)
 
 
 def lit_side(bgr_row: np.ndarray):
+    if bgr_row is None or bgr_row.size == 0 or bgr_row.shape[1] < 12:
+        return None
     m = pink_mask(bgr_row)
-    half = m.shape[1] // 2
-    lq = m[:, :half].mean()
-    ld = m[:, half:].mean()
-    if lq > 0.35 and lq > ld:
+    w = m.shape[1]
+    # Cắt bỏ rìa ngoài & khe giữa 2 nút Q / D để đo tập trung đúng lõi từng nút
+    q_slice = m[:, max(0, int(w * 0.04)) : max(2, int(w * 0.46))]
+    d_slice = m[:, min(w - 2, int(w * 0.54)) : min(w, int(w * 0.96))]
+    lq = float(q_slice.mean()) if q_slice.size else 0.0
+    ld = float(d_slice.mean()) if d_slice.size else 0.0
+    if lq >= 0.24 and lq >= ld * 1.8 + 0.08:
         return "q"
-    if ld > 0.35 and ld > lq:
+    if ld >= 0.24 and ld >= lq * 1.8 + 0.08:
         return "d"
     return None
 
@@ -230,6 +238,7 @@ class DamBocTurnWorker(BaseTurnWorker):
             self.on_status("Đang quét bảng Bao Đấm...", "#2ecc71", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
 
             row_box = None
+            row_viewport = None
             last_press = {"q": 0.0, "d": 0.0}
             pressed_waiting = None
             last_lit_time = 0.0
@@ -249,6 +258,10 @@ class DamBocTurnWorker(BaseTurnWorker):
                 sy = vp["ui_scale"]
                 area = {"left": gx, "top": gy, "width": gw, "height": gh}
                 min_h = max(12, int(round(gh * 0.025)))
+                viewport = (hwnd, gx, gy, gw, gh)
+                if viewport != row_viewport:
+                    row_box = pressed_waiting = None
+                    row_viewport = viewport
 
                 if self.debug_request.is_set():
                     self.debug_request.clear()
@@ -262,7 +275,13 @@ class DamBocTurnWorker(BaseTurnWorker):
                             f"[DEBUG] Đã lưu dam_bot/{out_path.name} ({img.shape[1]}x{img.shape[0]}, điểm hồng={pink_px})"
                         )
 
-                now = time.time()
+                if not hwnd or user32.GetForegroundWindow() != hwnd:
+                    row_box = pressed_waiting = None
+                    self.on_status("Đang chờ FiveM ở cửa sổ hiện tại…", "#fbbf24", "")
+                    self.stop_event.wait(0.10)
+                    continue
+
+                now = time.monotonic()
 
                 # Quét nhanh hàng nút Q/D (mỗi ~1ms)
                 if row_box is not None and now - last_lit_time < 0.9:
@@ -286,20 +305,22 @@ class DamBocTurnWorker(BaseTurnWorker):
                             if not ok_send and not warned_send_fail:
                                 warned_send_fail = True
                                 self.on_log("[!] Windows chặn SendInput -> hãy chạy run_hub.bat bằng quyền Admin!")
-                            last_press[side] = time.time()
+                            last_press[side] = time.monotonic()
                             pressed_waiting = side
+                            if not ok_send:
+                                continue
                             self.hits += 1
                             self.on_status(
                                 f"Đang đấm: Bấm {side.upper()}!",
                                 "#f1c40f",
                                 f"Số cú đấm: {self.hits}  |  Hiệp xong: {self.rounds}",
                             )
-                    time.sleep(0.001)
+                    self.stop_event.wait(0.001)
                     continue
 
                 # Quét toàn màn hình game (12.5 FPS khi chờ nút Bắt đầu / Tập tiếp để nhẹ CPU)
                 if now - last_full_scan < 0.08:
-                    time.sleep(0.008)
+                    self.stop_event.wait(0.08 - (now - last_full_scan))
                     continue
                 last_full_scan = now
                 bgr = grab_bgr(sct, area)
@@ -329,27 +350,29 @@ class DamBocTurnWorker(BaseTurnWorker):
                     if not ok_click and not warned_send_fail:
                         warned_send_fail = True
                         self.on_log("[!] Windows chặn click chuột -> hãy chạy tool bằng quyền Admin!")
-                    last_lit_time = time.time()
+                    last_lit_time = time.monotonic()
                     self.stop_event.wait(0.6)
                 elif res[0] == "continue":
-                    self.rounds += 1
                     cx, cy = res[1]
-                    self.on_log(f"[HẾT HIỆP {self.rounds}] Click Tập tiếp tại ({gx + cx}, {gy + cy})")
-                    self.on_status(f"Hết hiệp {self.rounds} -> Tập tiếp!", "#3498db", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
-                    mouse_click(gx + cx, gy + cy, hwnd=hwnd)
+                    if mouse_click(gx + cx, gy + cy, hwnd=hwnd):
+                        self.rounds += 1
+                        self.on_log(f"[HẾT HIỆP {self.rounds}] Click Tập tiếp tại ({gx + cx}, {gy + cy})")
+                        self.on_status(f"Hết hiệp {self.rounds} -> Tập tiếp!", "#3498db", f"Đấm: {self.hits}  |  Hiệp: {self.rounds}")
                     pressed_waiting = None
-                    last_lit_time = time.time()
+                    last_lit_time = time.monotonic()
                     self.stop_event.wait(0.6)
                 elif res[0] == "play":
                     key, box = res[1], res[2]
                     if row_box is None:
                         self.on_log(f"[OK] Đã tìm thấy hàng nút Q/D: {box}")
                     row_box = box
-                    last_lit_time = time.time()
+                    last_lit_time = time.monotonic()
                     if pressed_waiting != key:
-                        key_tap(key, hwnd=hwnd)
-                        last_press[key] = time.time()
+                        ok_send = key_tap(key, hwnd=hwnd)
+                        last_press[key] = time.monotonic()
                         pressed_waiting = key
+                        if not ok_send:
+                            continue
                         self.hits += 1
                         self.on_status(
                             f"Đang đấm: Bấm {key.upper()}!",
@@ -358,4 +381,4 @@ class DamBocTurnWorker(BaseTurnWorker):
                         )
                 else:
                     if row_box is not None:
-                        last_lit_time = time.time() - 0.5
+                        last_lit_time = time.monotonic() - 0.5

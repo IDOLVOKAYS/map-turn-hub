@@ -905,7 +905,8 @@ class ScreenSnipper(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setCursor(Qt.CursorShape.CrosshairCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.setGeometry(target_geom)
         self.show()
         self.raise_()
@@ -914,8 +915,13 @@ class ScreenSnipper(QWidget):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.close()
-            if self.on_cancel:
-                self.on_cancel()
+        else:
+            super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if self.on_cancel is not None:
+            QTimer.singleShot(0, self.on_cancel)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -934,7 +940,6 @@ class ScreenSnipper(QWidget):
             self._dragging = False
             self._end = event.position().toPoint()
             rect = QRect(self._start, self._end).normalized().intersected(self.rect())
-            self.close()
 
             phys_x = self.monitor["left"] + int(round(rect.x() * self._dpr))
             phys_y = self.monitor["top"] + int(round(rect.y() * self._dpr))
@@ -943,8 +948,8 @@ class ScreenSnipper(QWidget):
 
             if phys_w >= 10 and phys_h >= 10:
                 self.on_done({"left": phys_x, "top": phys_y, "width": phys_w, "height": phys_h})
-            elif self.on_cancel:
-                self.on_cancel()
+            else:
+                self.close()
 
     def paintEvent(self, _event):
         p = QPainter(self)

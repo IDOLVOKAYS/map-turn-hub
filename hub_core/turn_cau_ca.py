@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import time
 from ctypes import wintypes
+from functools import lru_cache
 from typing import Callable, Optional
 
 import cv2
@@ -13,6 +14,7 @@ from .win32_utils import (
     BaseTurnWorker,
     create_mss,
     force_activate_window,
+    grab_bgra,
     hardware_click,
     hardware_key_tap,
     hardware_move_abs,
@@ -27,10 +29,19 @@ from .win32_utils import (
 
 def is_minigame_active(img_bgr: np.ndarray, scale: float = 1.0) -> bool:
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    green_mask = cv2.inRange(hsv, np.array([35, 75, 75]), np.array([85, 255, 255]))
+    return _has_lake_color(hsv, scale)
+
+
+def _has_lake_color(hsv: np.ndarray, scale: float) -> bool:
+    green_mask = cv2.inRange(hsv, (30, 58, 58), (92, 255, 255))
     green_count = cv2.countNonZero(green_mask)
-    min_green = max(18, int(round(60.0 * (scale ** 2))))
+    min_green = max(18, int(round(56.0 * (scale ** 2))))
     return green_count > min_green
+
+
+@lru_cache(maxsize=16)
+def _lake_kernel(size: int) -> np.ndarray:
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
 
 def find_target_fish(
@@ -42,35 +53,51 @@ def find_target_fish(
     offset_x: int = 0,
     offset_y: int = 0,
     scale: float = 1.0,
+    prev_local_pos: Optional[tuple[float, float]] = None,
+    *,
+    hsv: Optional[np.ndarray] = None,
 ) -> Optional[tuple[int, int]]:
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    if hsv is None:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
 
-    mask = cv2.inRange(gray, 88, 145)
+    # Kết hợp dải độ xám chuẩn [82..152] với tương phản bóng cá cục bộ (chống lóa nắng trưa & tối ban đêm)
+    fixed_mask = cv2.inRange(gray, 82, 152)
+    blur_k = max(15, int(round(25 * scale)) | 1)
+    local_bg = cv2.GaussianBlur(gray, (blur_k, blur_k), 0)
+    contrast_diff = cv2.subtract(local_bg, gray)
+    adapt_mask = ((contrast_diff >= 15) & (gray >= 52) & (gray <= 172) & (hsv[:, :, 1] <= 125)).astype(np.uint8) * 255
+    mask = cv2.bitwise_or(fixed_mask, adapt_mask)
 
-    green_mask = cv2.inRange(hsv, np.array([28, 35, 35]), np.array([90, 255, 255]))
+    green_mask = cv2.inRange(hsv, (26, 35, 35), (92, 255, 255))
     k_sz = max(3, int(round(5 * scale)) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
-    green_mask_dilated = cv2.dilate(green_mask, kernel, iterations=1)
-    mask[green_mask_dilated > 0] = 0
+    green_mask_dilated = cv2.dilate(green_mask, _lake_kernel(k_sz))
+    mask = cv2.subtract(mask, green_mask_dilated)
 
-    cnts, _ = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     valid_candidates = []
     lake_cx = roi_width / 2.0
     lake_cy = roi_height / 2.0
-    max_radius_from_lake_center = min(roi_width, roi_height) * 0.42
+    max_radius_from_lake_center = min(roi_width, roi_height) * 0.43
 
-    # Co giãn kích thước con cá chuẩn theo tỷ lệ chiều cao hồ (chuẩn 1080p: 5.0..14.0px, diện tích > 45)
-    min_r = max(2.8, 5.0 * scale)
-    max_r = max(8.0, 14.2 * scale)
-    min_area = max(14.0, 45.0 * (scale ** 2))
+    # Co giãn kích thước con cá chuẩn theo tỷ lệ chiều cao hồ (chuẩn 1080p: 4.8..14.5px, diện tích > 42)
+    min_r = max(2.6, 4.8 * scale)
+    max_r = max(8.0, 14.5 * scale)
+    min_area = max(13.0, 42.0 * (scale ** 2))
 
     for cnt in cnts:
-        (center_x, center_y), radius = cv2.minEnclosingCircle(cnt)
         area = cv2.contourArea(cnt)
+        if area <= min_area:
+            continue
+        (center_x, center_y), radius = cv2.minEnclosingCircle(cnt)
+        if not (min_r <= radius <= max_r):
+            continue
 
-        if not (min_r <= radius <= max_r and area > min_area):
+        # Loại bỏ gợn sóng dài/mảnh: bóng cá có tỷ lệ lấp đầy hình tròn đủ đặc
+        circle_area = max(1.0, 3.14159 * radius * radius)
+        fill_ratio = area / circle_area
+        if fill_ratio < 0.26:
             continue
 
         dist_from_center = np.hypot(center_x - lake_cx, center_y - lake_cy)
@@ -81,18 +108,27 @@ def find_target_fish(
         if 0 <= cy_int < img_bgr.shape[0] and 0 <= cx_int < img_bgr.shape[1]:
             y1, y2 = max(0, cy_int - 2), min(img_bgr.shape[0], cy_int + 3)
             x1, x2 = max(0, cx_int - 2), min(img_bgr.shape[1], cx_int + 3)
-            patch = img_bgr[y1:y2, x1:x2]
+            patch = img_bgr[y1:y2, x1:x2, :3]
             avg_b, avg_g, avg_r = np.mean(patch, axis=(0, 1))
-            if avg_g > avg_r + 15 and avg_g > avg_b + 15:
+            if avg_g > avg_r + 14 and avg_g > avg_b + 14:
                 continue
 
-        valid_candidates.append((center_x, center_y, area, radius, dist_from_center))
+        # Điểm ưu tiên: diện tích * độ tròn * ưu tiên bám sát vị trí cá ở frame ngay trước đó
+        score = area * (0.65 + 0.35 * min(1.0, fill_ratio / 0.65))
+        if prev_local_pos is not None:
+            d_prev = np.hypot(center_x - prev_local_pos[0], center_y - prev_local_pos[1])
+            if d_prev <= 46.0 * scale:
+                score *= 1.45 - 0.35 * (d_prev / max(1.0, 46.0 * scale))
+
+        valid_candidates.append((score, center_x, center_y))
 
     if valid_candidates:
-        valid_candidates.sort(key=lambda c: c[2], reverse=True)
-        cx, cy, _, _, _ = valid_candidates[0]
-        screen_x = int(roi_left + cx + offset_x)
-        screen_y = int(roi_top + cy + offset_y)
+        _, cx, cy = max(valid_candidates, key=lambda c: c[0])
+        if prev_local_pos is not None and np.hypot(cx - prev_local_pos[0], cy - prev_local_pos[1]) <= 24.0 * scale:
+            cx = 0.78 * cx + 0.22 * prev_local_pos[0]
+            cy = 0.78 * cy + 0.22 * prev_local_pos[1]
+        screen_x = int(round(roi_left + cx + offset_x))
+        screen_y = int(round(roi_top + cy + offset_y))
         return screen_x, screen_y
 
     return None
@@ -165,33 +201,33 @@ class CauCaTurnWorker(BaseTurnWorker):
         return not self.stop_event.wait(seconds)
 
     @staticmethod
-    def _press_4() -> None:
+    def _press_4() -> bool:
         # Phím '4' chuẩn phần cứng: VK_4 = 0x34, ScanCode = 0x05
-        hardware_key_tap(0x34, 0x05, hold=0.06)
+        return hardware_key_tap(0x34, 0x05, hold=0.06)
 
-    def _execute_step_with_blink(self, target_hwnd: Optional[int], action_func) -> None:
+    def _execute_step_with_blink(self, target_hwnd: int, action_func: Callable[[], bool]) -> bool:
         if self.stop_event.is_set():
-            return
-
+            return False
         orig_hwnd = user32.GetForegroundWindow()
+        if orig_hwnd == target_hwnd:
+            return action_func()
+
         pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
-        orig_x, orig_y = pt.x, pt.y
-
-        is_different_window = bool(target_hwnd and orig_hwnd != target_hwnd)
+        force_activate_window(target_hwnd, wait_sec=0.03)
+        if user32.GetForegroundWindow() != target_hwnd:
+            return False
         try:
-            if is_different_window and target_hwnd:
-                force_activate_window(target_hwnd, wait_sec=0.03)
             if self.stop_event.is_set():
-                return
-            action_func()
+                return False
+            return action_func()
         finally:
-            if is_different_window:
-                time.sleep(0.02)
-                restore_user_context(orig_hwnd, orig_x, orig_y)
+            self.stop_event.wait(0.02)
+            if user32.GetForegroundWindow() == target_hwnd:
+                restore_user_context(orig_hwnd, pt.x, pt.y)
 
     def _fishing_minigame_loop(
-        self, sct, target_hwnd: Optional[int], roi_monitor: dict, fish_scale: float
+        self, sct, target_hwnd: int, roi_monitor: dict, fish_scale: float
     ) -> bool:
         self.on_log("[Câu Cá] Bắt đầu theo dõi và bám cá mục tiêu...")
         self.on_status(
@@ -199,26 +235,38 @@ class CauCaTurnWorker(BaseTurnWorker):
             "#f1c40f",
             f"Chu kỳ: {self.cycle_count}  |  Câu xong: {self.caught_count}",
         )
-        start_track_time = time.time()
-        last_seen_time = time.time()
+        start_track_time = last_seen_time = time.monotonic()
 
-        if target_hwnd:
-            force_activate_window(target_hwnd, wait_sec=0.03)
+        force_activate_window(target_hwnd, wait_sec=0.03)
 
         completed = False
+        prev_local_fish: Optional[tuple[float, float]] = None
+        last_fish_seen_t = 0.0
         while not self.stop_event.is_set():
-            sct_img = sct.grab(roi_monitor)
-            frame = np.asarray(sct_img)[:, :, :3]
+            now_f = time.monotonic()
+            if (now_f - start_track_time) > 45.0:
+                self.on_log("[Câu Cá] Hết thời gian chờ minigame, chuyển chu kỳ mới.")
+                break
+            if user32.GetForegroundWindow() != target_hwnd:
+                last_seen_time = now_f
+                self.stop_event.wait(0.1)
+                continue
+            frame = grab_bgra(sct, roi_monitor)
+            if frame is None:
+                self.stop_event.wait(0.05)
+                continue
 
-            if not is_minigame_active(frame, fish_scale):
-                if time.time() - last_seen_time > 0.8:
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            if not _has_lake_color(hsv, fish_scale):
+                if now_f - last_seen_time > 0.8:
                     self.on_log("[Câu Cá] Minigame đã kết thúc (xong 2 lượt câu)!")
                     completed = True
                     break
                 self.stop_event.wait(0.05)
                 continue
 
-            last_seen_time = time.time()
+            last_seen_time = now_f
+            active_prev = prev_local_fish if (now_f - last_fish_seen_t) <= 0.30 else None
 
             fish_pos = find_target_fish(
                 frame,
@@ -229,15 +277,19 @@ class CauCaTurnWorker(BaseTurnWorker):
                 self.offset_x,
                 self.offset_y,
                 scale=fish_scale,
+                prev_local_pos=active_prev,
+                hsv=hsv,
             )
             if fish_pos:
-                move_mouse_hover(fish_pos[0], fish_pos[1])
+                prev_local_fish = (
+                    float(fish_pos[0] - roi_monitor["left"] - self.offset_x),
+                    float(fish_pos[1] - roi_monitor["top"] - self.offset_y),
+                )
+                last_fish_seen_t = now_f
+                if not self.stop_event.is_set() and user32.GetForegroundWindow() == target_hwnd:
+                    move_mouse_hover(fish_pos[0], fish_pos[1])
 
-            if time.time() - start_track_time > 45.0:
-                self.on_log("[Câu Cá] Hết thời gian chờ minigame, chuyển chu kỳ mới.")
-                break
-
-            time.sleep(0.015)
+            self.stop_event.wait(0.015)
 
         return completed
 
@@ -251,12 +303,15 @@ class CauCaTurnWorker(BaseTurnWorker):
                 )
             else:
                 self.on_log(
-                    f"[Câu Cá] Chưa thấy FiveM -> dùng Màn {vp0['mon_idx']} ({vp0['width']}x{vp0['height']}) "
-                    f"Confirm=({cx0},{cy0})"
+                    "[Câu Cá] Đang chờ cửa sổ FiveM."
                 )
 
             while not self.stop_event.is_set():
-                target_hwnd, (cx, cy), roi_monitor, fish_scale, _vp = self.resolve_targets(sct)
+                target_hwnd, _, _, _, _ = self.resolve_targets(sct)
+                if target_hwnd is None:
+                    self.on_status("Đang chờ cửa sổ FiveM…", "#fbbf24", "")
+                    self.stop_event.wait(0.25)
+                    continue
 
                 self.cycle_count += 1
                 # Bước 1: Bấm phím 4
@@ -266,18 +321,29 @@ class CauCaTurnWorker(BaseTurnWorker):
                     "#2ecc71",
                     f"Chu kỳ: {self.cycle_count}  |  Câu xong: {self.caught_count}",
                 )
-                self._execute_step_with_blink(target_hwnd, self._press_4)
+                if not self._execute_step_with_blink(target_hwnd, self._press_4):
+                    if not self.stop_event.is_set():
+                        self.on_status("Gửi phím 4 chưa thành công", "#fbbf24", "Kiểm tra focus và quyền chạy của FiveM")
+                    self.stop_event.wait(0.25)
+                    continue
                 if not self._smart_sleep(self.wait_after_4):
                     break
 
                 # Bước 2: Click Confirm (đã tự co giãn theo cửa sổ FiveM!)
+                confirm_hwnd, (cx, cy), _, _, _ = self.resolve_targets(sct)
+                if confirm_hwnd != target_hwnd:
+                    continue
                 self.on_log(f"[Chu kỳ #{self.cycle_count}] Click Confirm ({cx}, {cy})...")
                 self.on_status(
                     f"Bước 2: Click Confirm ({cx}, {cy})...",
                     "#2ecc71",
                     f"Chu kỳ: {self.cycle_count}  |  Câu xong: {self.caught_count}",
                 )
-                self._execute_step_with_blink(target_hwnd, lambda x=cx, y=cy: hardware_click(x, y))
+                if not self._execute_step_with_blink(target_hwnd, lambda: hardware_click(cx, cy)):
+                    if not self.stop_event.is_set():
+                        self.on_status("Click Confirm chưa thành công", "#fbbf24", "Kiểm tra focus và quyền chạy của FiveM")
+                    self.stop_event.wait(0.25)
+                    continue
                 if not self._smart_sleep(self.wait_after_confirm):
                     break
 
@@ -289,13 +355,14 @@ class CauCaTurnWorker(BaseTurnWorker):
                     f"Chu kỳ: {self.cycle_count}  |  Câu xong: {self.caught_count}",
                 )
                 lake_detected = False
-                check_start = time.time()
+                check_start = time.monotonic()
 
-                while time.time() - check_start < self.wait_for_lake_timeout and not self.stop_event.is_set():
-                    target_hwnd, _, roi_monitor, fish_scale, _ = self.resolve_targets(sct)
-                    sct_img = sct.grab(roi_monitor)
-                    frame = np.asarray(sct_img)[:, :, :3]
-                    if is_minigame_active(frame, fish_scale):
+                while time.monotonic() - check_start < self.wait_for_lake_timeout and not self.stop_event.is_set():
+                    lake_hwnd, _, roi_monitor, fish_scale, _ = self.resolve_targets(sct)
+                    if lake_hwnd != target_hwnd:
+                        break
+                    frame = grab_bgra(sct, roi_monitor)
+                    if frame is not None and is_minigame_active(frame, fish_scale):
                         lake_detected = True
                         break
                     self.stop_event.wait(0.1)

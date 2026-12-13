@@ -52,9 +52,6 @@ class SpeedRhythmTurnWorker(BaseTurnWorker):
     def request_debug_capture(self) -> None:
         self.debug_request.set()
 
-    def _cleanup(self) -> None:
-        engine.release_all_dance_keys()
-
     def _is_hub_focused(self) -> bool:
         if not self.get_hub_hwnd:
             return False

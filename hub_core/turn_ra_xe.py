@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import time
 from typing import Callable, Optional
 
 from .win32_utils import BaseTurnWorker, resolve_fivem_viewport, user32
@@ -68,25 +67,22 @@ class RaXeTurnWorker(BaseTurnWorker):
         self.pause_between_rolls: float = 0.50
         self.roll_count: int = 0
 
-    def _do_fast_roll_down(self, total_notches: int) -> None:
+    def _do_fast_roll_down(self, total_notches: int, hwnd: int) -> int:
         """Thực hiện 1 cú lăn chuột xuống thật nhanh (chia xung 5 nấc / 2ms, dùng sẵn buffer pre-allocated)."""
         remaining = max(1, int(total_notches))
+        sent_total = 0
         while remaining > 0 and not self.stop_event.is_set():
+            if user32.GetForegroundWindow() != hwnd:
+                break
             n = 5 if remaining >= 5 else remaining
-            user32.SendInput(n, _WHEEL_BATCH_CACHE[n], _INPUT_SIZE)
+            sent = user32.SendInput(n, _WHEEL_BATCH_CACHE[n], _INPUT_SIZE)
+            sent_total += sent
+            if sent < n:
+                break
             remaining -= n
             if remaining > 0:
-                time.sleep(0.002)
-
-    def _smart_sleep(self, duration: float) -> bool:
-        """Ngưng đúng thời gian quy định nhưng ngắt ngay lập tức nếu bấm dừng."""
-        end_t = time.perf_counter() + max(0.02, float(duration))
-        while not self.stop_event.is_set():
-            rem = end_t - time.perf_counter()
-            if rem <= 0:
-                return True
-            self.stop_event.wait(min(0.010, rem))
-        return False
+                self.stop_event.wait(0.002)
+        return sent_total
 
     def _run(self) -> None:
         vp0 = resolve_fivem_viewport()
@@ -96,21 +92,19 @@ class RaXeTurnWorker(BaseTurnWorker):
                 f"Ngưng {self.pause_between_rolls:.2f}s"
             )
         else:
-            self.on_log(
-                f"[Rã Xe] Bắt đầu Auto Lăn Chuột: {self.notches_per_roll} nấc/nhịp -> "
-                f"Ngưng {self.pause_between_rolls:.2f}s"
-            )
+            self.on_log("[Rã Xe] Đang chờ cửa sổ FiveM.")
 
         while not self.stop_event.is_set():
             notches = max(1, int(self.notches_per_roll))
             pause_s = max(0.05, float(self.pause_between_rolls))
 
-            # Nếu người dùng đang bấm chuột chỉnh thanh trượt ngay trên cửa sổ Hub thì tạm nhường, không lăn trúng Hub
+            target_hwnd = resolve_fivem_viewport()["hwnd"]
             my_hwnd = self.get_hub_hwnd() if self.get_hub_hwnd else 0
             fg_hwnd = int(user32.GetForegroundWindow() or 0)
-            if my_hwnd and fg_hwnd == my_hwnd:
+            if not target_hwnd or fg_hwnd != target_hwnd:
                 self.on_status(
-                    "Tạm nhường chuột (Đang ở cửa sổ Hub)...",
+                    "Tạm nhường chuột (Đang ở cửa sổ Hub)…" if my_hwnd and fg_hwnd == my_hwnd
+                    else "Đang chờ FiveM ở cửa sổ hiện tại…",
                     "#fbbf24",
                     f"Mức lăn: {notches} nấc  |  Nghỉ: {pause_s:.2f}s  |  Tổng: {self.roll_count}",
                 )
@@ -118,18 +112,22 @@ class RaXeTurnWorker(BaseTurnWorker):
                 continue
 
             # 1. Thực hiện 1 cú lăn chuột xuống siêu tốc
-            self._do_fast_roll_down(notches)
+            sent = self._do_fast_roll_down(notches, target_hwnd)
             if self.stop_event.is_set():
                 break
+            if not sent:
+                self.on_status("Gửi cuộn chuột chưa thành công", "#fbbf24", "Kiểm tra focus và quyền chạy của FiveM")
+                self.stop_event.wait(max(0.25, pause_s))
+                continue
             self.roll_count += 1
             self.on_status(
-                f"Đã lăn xuống {notches} nấc (Lần #{self.roll_count})!",
+                f"Đã lăn xuống {sent}/{notches} nấc (Lần #{self.roll_count})!",
                 "#f1c40f",
                 f"Mức lăn: {notches} nấc  |  Nghỉ: {pause_s:.2f}s  |  Tổng: {self.roll_count}",
             )
 
             # 2. Ngưng đúng chu kỳ trước khi lăn nhịp kế tiếp
-            if not self._smart_sleep(pause_s):
+            if self.stop_event.wait(pause_s):
                 break
             if not self.stop_event.is_set():
                 self.on_status(

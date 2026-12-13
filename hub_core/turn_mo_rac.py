@@ -38,11 +38,12 @@ class MoRacTurnWorker(BaseTurnWorker):
         if self.on_progress:
             self.on_progress(0.0, 0.0)
 
-    def _press_e_direct(self, target_hwnd: Optional[int]) -> None:
-        if target_hwnd:
-            force_activate_window(target_hwnd, wait_sec=0.03)
+    def _press_e_direct(self, target_hwnd: int) -> bool:
+        force_activate_window(target_hwnd, wait_sec=0.03)
+        if self.stop_event.is_set() or user32.GetForegroundWindow() != target_hwnd:
+            return False
         # Gửi đồng thời Virtual-Key + ScanCode cho phím E (VK=0x45, Scan=0x12) giữ đúng 0.15s
-        hardware_key_tap(0x45, 0x12, hold=self.key_hold_time)
+        return hardware_key_tap(0x45, 0x12, hold=self.key_hold_time)
 
     def _run(self) -> None:
         vp0 = resolve_fivem_viewport()
@@ -51,16 +52,19 @@ class MoRacTurnWorker(BaseTurnWorker):
             self.on_log(
                 f"[Mở Rác] Đã kết nối FiveM ({vp0['title']}) | Màn {vp0['mon_idx']} {vp0['width']}x{vp0['height']}"
             )
-        else:
-            self.on_log("[Mở Rác] Chưa thấy FiveM -> gửi phím E vào cửa sổ đang mở.")
-
         while not self.stop_event.is_set():
-            if not target_hwnd or not user32.IsWindow(target_hwnd):
-                target_hwnd = resolve_fivem_viewport()["hwnd"]
+            target_hwnd = resolve_fivem_viewport()["hwnd"]
+            if not target_hwnd:
+                self.on_status("Đang chờ cửa sổ FiveM…", "#fbbf24", "")
+                self.stop_event.wait(0.25)
+                continue
+            if not self._press_e_direct(target_hwnd):
+                self.on_status("Gửi phím E chưa thành công", "#fbbf24", "Kiểm tra focus và quyền chạy của FiveM")
+                self.stop_event.wait(0.25)
+                continue
 
             # 1. Bấm phím E
             self.press_count += 1
-            self._press_e_direct(target_hwnd)
             self.on_log(f"[LẦN {self.press_count}] -> ĐÃ BẤM PHÍM 'E'!")
             self.on_status(
                 f"Đã bấm phím E (lần #{self.press_count})",
@@ -70,9 +74,9 @@ class MoRacTurnWorker(BaseTurnWorker):
 
             # 2. Đếm ngược tới lần bấm tiếp theo
             interval = max(0.3, float(self.interval_seconds))
-            start_time = time.time()
+            start_time = time.monotonic()
             while not self.stop_event.is_set():
-                elapsed = time.time() - start_time
+                elapsed = time.monotonic() - start_time
                 if elapsed >= interval:
                     break
                 remain = max(0.0, interval - elapsed)
@@ -84,7 +88,7 @@ class MoRacTurnWorker(BaseTurnWorker):
                     "#2ecc71",
                     f"Chu kỳ: {interval:.1f}s  |  Tổng lần bấm: {self.press_count}",
                 )
-                self.stop_event.wait(0.08)
+                self.stop_event.wait(min(0.08, remain))
 
-            if self.on_progress:
+            if self.on_progress and not self.stop_event.is_set():
                 self.on_progress(1.0, 0.0)

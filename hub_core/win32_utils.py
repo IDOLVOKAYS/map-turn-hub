@@ -41,6 +41,8 @@ RESERVED_BOT_VKS: dict[int, str] = {
     0x53: "S",
     0x44: "D",
     0x51: "Q",
+    0x31: "1",
+    0x32: "2",
     0x34: "4",
     0x20: "SPACE",
     0x09: "TAB",
@@ -110,7 +112,8 @@ for _vk_chr in range(0x41, 0x5B):
 
 
 def vk_to_name(vk: int, fallback: str = "F3") -> str:
-    return HOTKEY_VK_NAMES.get(int(vk), fallback)
+    key = int(vk)
+    return HOTKEY_VK_NAMES.get(key, RESERVED_BOT_VKS.get(key, fallback))
 
 
 def poll_hotkey_capture() -> tuple[str, int, str]:
@@ -168,12 +171,17 @@ def create_mss():
     return factory()
 
 
-def grab_bgr(sct, region: dict) -> Optional[np.ndarray]:
-    """Zero-copy BGR view over MSS ScreenShot buffer (saves ~3.7ms & 8.3MB RAM per 1080p capture)."""
+def grab_bgra(sct, region: dict) -> Optional[np.ndarray]:
+    """Return a view over the MSS screenshot buffer."""
     try:
-        return np.asarray(sct.grab(region))[:, :, :3]
+        return np.asarray(sct.grab(region))
     except Exception:
         return None
+
+
+def grab_bgr(sct, region: dict) -> Optional[np.ndarray]:
+    bgra = grab_bgra(sct, region)
+    return bgra[:, :, :3] if bgra is not None else None
 
 
 _NON_GAME_CLASSES = {
@@ -226,7 +234,7 @@ def find_fivem_window() -> tuple[Optional[int], str]:
     # Throttled EnumWindows fallback (at most 2x/sec when game is closed so fast scan loops use 0% CPU)
     if (now - _LAST_ENUM_TIME) < 0.45:
         cached_hwnd, cached_title = _LAST_ENUM_RESULT
-        if cached_hwnd and user32.IsWindow(cached_hwnd) and not user32.IsIconic(cached_hwnd):
+        if cached_hwnd and user32.IsWindowVisible(cached_hwnd) and not user32.IsIconic(cached_hwnd):
             return cached_hwnd, cached_title
         if cached_hwnd is None:
             return None, ""
@@ -284,10 +292,9 @@ def get_client_screen_rect(hwnd: Optional[int]) -> Optional[tuple[int, int, int,
     """Return exact inner client canvas (left, top, width, height) of hwnd, excluding Windowed titlebars/borders."""
     if hwnd and user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
         r = wintypes.RECT()
-        if user32.GetClientRect(hwnd, ctypes.byref(r)):
-            pt = wintypes.POINT(0, 0)
-            user32.ClientToScreen(hwnd, ctypes.byref(pt))
-            if r.right > 300 and r.bottom > 200:
+        if user32.GetClientRect(hwnd, ctypes.byref(r)) and r.right > 300 and r.bottom > 200:
+            pt = wintypes.POINT()
+            if user32.ClientToScreen(hwnd, ctypes.byref(pt)):
                 return int(pt.x), int(pt.y), int(r.right), int(r.bottom)
     return None
 
@@ -545,7 +552,7 @@ def hardware_move_abs(x: int, y: int) -> None:
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_WIN_INPUT))
 
 
-def hardware_click(x: int, y: int) -> None:
+def hardware_click(x: int, y: int) -> bool:
     """Click chuột phần cứng chuẩn xác trên mọi màn hình (kể cả tọa độ âm Màn phụ & lệch DPI)."""
     hardware_move_abs(x - 2, y)
     time.sleep(0.025)
@@ -556,20 +563,26 @@ def hardware_click(x: int, y: int) -> None:
     down.union.mi = _WIN_MOUSEINPUT(0, 0, 0, 0x0002, 0, 0)
     up = _WIN_INPUT(type=0)
     up.union.mi = _WIN_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0)
-    user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_WIN_INPUT))
-    time.sleep(0.045)
-    user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_WIN_INPUT))
+    sent_down = user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_WIN_INPUT))
+    try:
+        time.sleep(0.045)
+    finally:
+        sent_up = user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_WIN_INPUT))
+    return bool(sent_down and sent_up)
 
 
-def hardware_key_tap(vk: int, scan: int, hold: float = 0.05) -> None:
-    """Gửi đồng thời cả Virtual-Key + Hardware ScanCode để mọi bàn phím / laptop đều nhận 100%."""
+def hardware_key_tap(vk: int, scan: int, hold: float = 0.05) -> bool:
+    """Gửi cặp nhấn và nhả phím kèm Virtual-Key và scan code."""
     down = _WIN_INPUT(type=1)
     down.union.ki = _WIN_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0, time=0, dwExtraInfo=0)
     up = _WIN_INPUT(type=1)
     up.union.ki = _WIN_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0x0002, time=0, dwExtraInfo=0)
-    user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_WIN_INPUT))
-    time.sleep(hold)
-    user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_WIN_INPUT))
+    sent_down = user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(_WIN_INPUT))
+    try:
+        time.sleep(hold)
+    finally:
+        sent_up = user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(_WIN_INPUT))
+    return bool(sent_down and sent_up)
 
 
 def force_activate_window(hwnd: Optional[int], wait_sec: float = 0.025) -> None:
@@ -632,55 +645,60 @@ class BaseTurnWorker:
         self.on_status = on_status  # (status_text, color_hex, detail_text)
         self.stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._running = False
+        self._lifecycle_lock = threading.Lock()
 
     @property
     def is_running(self) -> bool:
-        return self._running and self._thread is not None and self._thread.is_alive()
+        thread = self._thread
+        return thread is not None and thread.is_alive()
 
     def validate_before_start(self) -> Optional[str]:
         """Return an error string if unable to start, otherwise None."""
         return None
 
     def start(self) -> tuple[bool, str]:
-        if self.is_running:
+        return self._start_task(self._run, self.validate_before_start)
+
+    def _start_task(
+        self, run: Callable[[], None], validate: Optional[Callable[[], Optional[str]]] = None
+    ) -> tuple[bool, str]:
+        with self._lifecycle_lock:
+            if self.is_running:
+                if self.stop_event.is_set():
+                    return False, "Turn đang dừng."
+                return True, ""
+            if validate is not None:
+                err = validate()
+                if err:
+                    return False, err
+            self.stop_event.clear()
+            self._thread = threading.Thread(target=self._wrapped_run, args=(run,), daemon=True)
+            self._thread.start()
             return True, ""
-        err = self.validate_before_start()
-        if err:
-            return False, err
-        self.stop_event.clear()
-        self._running = True
-        self._thread = threading.Thread(target=self._wrapped_run, daemon=True)
-        self._thread.start()
-        return True, ""
 
     def stop(self) -> None:
-        self._running = False
-        self.stop_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
-        self._cleanup()
+        with self._lifecycle_lock:
+            self.stop_event.set()
 
-    def _wrapped_run(self) -> None:
+    def _wrapped_run(self, run: Callable[[], None]) -> None:
         timer_boosted = False
         try:
             try:
-                ctypes.windll.winmm.timeBeginPeriod(1)
-                timer_boosted = True
+                timer_boosted = ctypes.windll.winmm.timeBeginPeriod(1) == 0
             except Exception:
                 pass
-            self._run()
+            run()
         except Exception as exc:
             self.on_log(f"[LỖI] {exc}")
             self.on_status(f"Lỗi: {exc}", "#ff5555", "")
         finally:
-            self._running = False
-            self._cleanup()
-            if timer_boosted:
-                try:
+            try:
+                self._cleanup()
+            except Exception as exc:
+                self.on_log(f"[LỖI] Khi dừng turn: {exc}")
+            finally:
+                if timer_boosted:
                     ctypes.windll.winmm.timeEndPeriod(1)
-                except Exception:
-                    pass
 
     def _run(self) -> None:
         raise NotImplementedError

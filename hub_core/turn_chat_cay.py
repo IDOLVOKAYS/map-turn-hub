@@ -16,6 +16,7 @@ from .win32_utils import (
     BaseTurnWorker,
     create_mss,
     find_fivem_window,
+    force_activate_window,
     resolve_fivem_viewport,
     user32,
     validate_custom_region,
@@ -120,30 +121,45 @@ class WinInput:
         cls._send_mouse(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
 
     @classmethod
-    def drag_smooth(cls, x1: int, y1: int, x2: int, y2: int):
+    def drag_smooth(cls, x1: int, y1: int, x2: int, y2: int, hwnd: int, stop_event: threading.Event) -> bool:
         """Hardware SendInput drag: move -> LEFTDOWN -> 6px dragstart nudge -> smooth ease -> LEFTUP."""
+        def interrupted(delay: float) -> bool:
+            return stop_event.wait(delay) or user32.GetForegroundWindow() != hwnd
+
+        if interrupted(0):
+            return False
         cls.move_abs(x1, y1)
-        time.sleep(0.09)
+        if interrupted(0.09):
+            return False
         cls._send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN)
-        time.sleep(0.09)
+        completed = False
+        try:
+            if interrupted(0.09):
+                return False
 
-        # Nudge 6px to reliably trigger HTML5/React dragstart threshold
-        cls.move_abs(x1 + 6, y1)
-        time.sleep(0.05)
+            # Nudge 6px to trigger the game UI's drag threshold.
+            cls.move_abs(x1 + 6, y1)
+            if interrupted(0.05):
+                return False
 
-        steps = 20
-        for i in range(1, steps + 1):
-            t = i / steps
-            ease = 3 * t * t - 2 * t * t * t
-            nx = int(x1 + (x2 - x1) * ease)
-            ny = int(y1 + (y2 - y1) * ease)
-            cls.move_abs(nx, ny)
-            time.sleep(0.014)
+            steps = 20
+            for i in range(1, steps + 1):
+                t = i / steps
+                ease = 3 * t * t - 2 * t * t * t
+                cls.move_abs(int(x1 + (x2 - x1) * ease), int(y1 + (y2 - y1) * ease))
+                if interrupted(0.014):
+                    return False
 
-        cls.move_abs(x2, y2)
-        time.sleep(0.12)
-        cls._send_mouse(0, 0, MOUSEEVENTF_LEFTUP)
-        time.sleep(0.10)
+            cls.move_abs(x2, y2)
+            completed = not interrupted(0.12)
+        finally:
+            try:
+                if not completed and user32.GetForegroundWindow() == hwnd:
+                    cls.move_abs(x1, y1)
+            finally:
+                cls._send_mouse(0, 0, MOUSEEVENTF_LEFTUP)
+        stop_event.wait(0.10)
+        return completed
 
     @staticmethod
     def find_game_hwnd() -> int:
@@ -216,17 +232,6 @@ class WinInput:
         mx1, my1 = mon["left"], mon["top"]
         mx2, my2 = mx1 + mon["width"], my1 + mon["height"]
         return rect[0] < mx2 and rect[2] > mx1 and rect[1] < my2 and rect[3] > my1
-
-    @staticmethod
-    def focus_window(hwnd: int):
-        if not hwnd:
-            return
-        try:
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
 
     @staticmethod
     def press_key(key: str):
@@ -309,7 +314,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
         self.on_scan_preview = on_scan_preview
 
         self.dropping = False
-        self.drop_lock = threading.Lock()
+        self._drop_test_requested = threading.Event()
         self.press_count = 0
         self.tree_count = 0
         self.drop_count = 0
@@ -432,8 +437,8 @@ class ChatCayTurnWorker(BaseTurnWorker):
             x0, y0 = max_loc
             bg_ok = max_bg_mean is None or float(screen_gray[y0 : y0 + th, x0 : x0 + tw].mean()) <= max_bg_mean
             base_score = float(max_val) if bg_ok else 0.0
-            # Fast-path: ở 1080p chuẩn hoặc khi đã khớp cao ở tỉ lệ 1.0x -> trả kết quả ngay lập tức (~2-4ms)!
-            if not multi_scale or base_score >= fast_accept:
+            # Fast-path: đã khớp cao ở tỉ lệ 1.0x -> trả kết quả ngay (~2ms); nếu xấp xỉ ngưỡng ở Windowed -> tự bù ±7%
+            if base_score >= fast_accept or (not multi_scale and not (0.42 <= base_score < 0.68)):
                 return base_score, x0 + tw // 2, y0 + th // 2
         elif not multi_scale:
             return 0.0, 0, 0
@@ -443,8 +448,9 @@ class ChatCayTurnWorker(BaseTurnWorker):
         best = base_score
         best_cx = x0 + tw // 2 if base_score > 0 else 0
         best_cy = y0 + th // 2 if base_score > 0 else 0
-        for scale in (0.75, 0.85, 1.15, 1.3):
-            nw, nh = int(tw * scale), int(th * scale)
+        probe_scales = (0.75, 0.85, 0.93, 1.07, 1.15, 1.30) if multi_scale else (0.93, 1.07)
+        for scale in probe_scales:
+            nw, nh = int(round(tw * scale)), int(round(th * scale))
             if nw < 10 or nh < 10 or nh > sh or nw > sw:
                 continue
             resized = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
@@ -480,7 +486,7 @@ class ChatCayTurnWorker(BaseTurnWorker):
     def _bag_open_score(self, sct, bag_region: dict, screen_h: int, use_ms: bool) -> float:
         if self.bag_open_template_gray is None:
             return 0.0
-        raw = np.array(sct.grab(bag_region))
+        raw = np.asarray(sct.grab(bag_region))
         gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
         tpl = self._get_scaled_tpl(self.bag_open_template_gray, screen_h)
         score, _, _ = self._match_pos(gray, tpl, use_ms)
@@ -493,27 +499,41 @@ class ChatCayTurnWorker(BaseTurnWorker):
     def _find_empty_ground_slot(
         sct, full_screen: dict, skip_indices: set[int]
     ) -> tuple[int, int, int]:
-        """Scan 2x10 ĐỒ DƯỚI ĐẤT slots using adaptive pixel std so snow/day/night all work."""
-        raw = np.array(sct.grab(full_screen))
-        gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
+        """Quét 2x10 ô ĐỒ DƯỚI ĐẤT kết hợp độ lệch chuẩn sáng + biên độ tương phản (p95-p5) + độ bão hòa màu."""
         w, h = full_screen["width"], full_screen["height"]
         pad = max(14, int(w * 0.013))
+        centers_x = [int(w * pct) for pct in GROUND_SLOTS_X_PCT]
+        centers_y = [int(h * pct) for pct in GROUND_SLOTS_Y_PCT]
+        left, right = max(0, min(centers_x) - pad), min(w, max(centers_x) + pad)
+        top, bottom = max(0, min(centers_y) - pad), min(h, max(centers_y) + pad)
+        region = {
+            "left": full_screen["left"] + left,
+            "top": full_screen["top"] + top,
+            "width": right - left,
+            "height": bottom - top,
+        }
+        bgra = np.asarray(sct.grab(region))
+        gray = cv2.cvtColor(bgra, cv2.COLOR_BGRA2GRAY)
+        hsv_s = cv2.cvtColor(bgra, cv2.COLOR_BGR2HSV)[:, :, 1]
 
         slots = []
         idx = 0
-        for y_pct in GROUND_SLOTS_Y_PCT:
-            cy = int(h * y_pct)
-            for x_pct in GROUND_SLOTS_X_PCT:
-                cx = int(w * x_pct)
-                y1, y2 = max(0, cy - pad), min(h, cy + pad)
-                x1, x2 = max(0, cx - pad), min(w, cx + pad)
-                patch = gray[y1:y2, x1:x2]
-                s_val = float(patch.std()) if patch.size > 0 else 99.0
+        for cy in centers_y:
+            for cx in centers_x:
+                y1, y2 = max(0, cy - pad) - top, min(h, cy + pad) - top
+                x1, x2 = max(0, cx - pad) - left, min(w, cx + pad) - left
+                patch_g = gray[y1:y2, x1:x2]
+                patch_s = hsv_s[y1:y2, x1:x2]
+                if patch_g.size > 0:
+                    span_g = float(np.percentile(patch_g, 94) - np.percentile(patch_g, 6))
+                    s_val = float(patch_g.std()) + 0.25 * span_g + 0.35 * float(patch_s.std())
+                else:
+                    s_val = 999.0
                 slots.append((idx, cx, cy, s_val))
                 idx += 1
 
         min_std = min((s[3] for s in slots), default=0.0)
-        empty_limit = max(9.0, min_std + 6.0)
+        empty_limit = max(13.0, min_std + 8.5)
         for s_idx, cx, cy, s_val in slots:
             if s_idx not in skip_indices and s_val <= empty_limit:
                 return s_idx, full_screen["left"] + cx, full_screen["top"] + cy
@@ -538,35 +558,26 @@ class ChatCayTurnWorker(BaseTurnWorker):
         sct,
         full_screen: dict,
         multi_scale: bool,
-        cancel_ev: Optional[threading.Event] = None,
-    ) -> None:
-        if cancel_ev is None:
-            cancel_ev = self.stop_event
-        if not self.drop_lock.acquire(blocking=False):
-            return
+    ) -> bool:
+        cancel_ev = self.stop_event
+        if cancel_ev.is_set():
+            return False
         self.dropping = True
-
-        my_hwnd = self.get_hub_hwnd() if self.get_hub_hwnd else 0
-        prev_hwnd = user32.GetForegroundWindow()
-        game_hwnd = WinInput.find_game_hwnd()
-        if not game_hwnd:
-            found_hwnd, _ = find_fivem_window()
-            game_hwnd = int(found_hwnd or 0)
-
-        if game_hwnd:
-            WinInput.focus_window(game_hwnd)
-        elif prev_hwnd and prev_hwnd != my_hwnd:
-            game_hwnd = prev_hwnd
-
-        self._emit_status("Chuyển vào game & kéo gỗ...", "#e67e22")
-        # Chỉ tạm ẩn bảng Hub nếu Hub đang nằm đè trên cùng màn hình với FiveM (không nháy nếu để ở màn phụ!)
         did_hide_hub = False
-        if self.on_hide_ui and WinInput.window_overlaps_monitor(my_hwnd, full_screen):
-            self.on_hide_ui()
-            did_hide_hub = True
-        time.sleep(0.22)
-
         try:
+            my_hwnd = self.get_hub_hwnd() if self.get_hub_hwnd else 0
+            game_hwnd, _ = find_fivem_window()
+            if not game_hwnd:
+                self.on_log("[Chặt Cây] Đang chờ cửa sổ FiveM để vứt gỗ.")
+                return False
+            force_activate_window(game_hwnd)
+            self._emit_status("Chuyển vào game & kéo gỗ...", "#e67e22")
+            if self.on_hide_ui and WinInput.window_overlaps_monitor(my_hwnd, full_screen):
+                self.on_hide_ui()
+                did_hide_hub = True
+            if cancel_ev.wait(0.22) or user32.GetForegroundWindow() != game_hwnd:
+                return False
+
             w, h = full_screen["width"], full_screen["height"]
             bag_region = {
                 "left": full_screen["left"] + int(w * 0.12),
@@ -581,8 +592,10 @@ class ChatCayTurnWorker(BaseTurnWorker):
             last_bscore = self._bag_open_score(sct, bag_region, h, use_ms)
             bag_is_open = last_bscore >= 0.58
             for tab_try in range(2):
-                if bag_is_open or cancel_ev.is_set():
+                if bag_is_open:
                     break
+                if cancel_ev.is_set() or user32.GetForegroundWindow() != game_hwnd:
+                    return False
                 self.on_log(f"[Chặt Cây] Bấm Tab mở túi (lần {tab_try + 1})...")
                 WinInput.press_key("tab")
                 deadline = time.perf_counter() + 1.5
@@ -597,18 +610,18 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 fg_now = user32.GetForegroundWindow()
                 self.on_log(f"[LỖI] Túi chưa mở (khớp={last_bscore:.2f}, fg={WinInput.hwnd_info(fg_now)})")
                 self._emit_status("Lỗi: Túi chưa mở! Xem nhật ký bên dưới.", "#ff5555")
-                return
+                return False
 
             if cancel_ev.wait(0.20):
-                return
+                return False
 
             # 2) Quét & kéo từng loại gỗ sang ô TRỐNG ở ĐỒ DƯỚI ĐẤT, có xác minh sau khi kéo
             used_slots: set[int] = set()
             dropped_stacks = 0
 
             for _ in range(10):
-                if cancel_ev.is_set():
-                    break
+                if cancel_ev.is_set() or user32.GetForegroundWindow() != game_hwnd:
+                    return False
                 raw = np.asarray(sct.grab(bag_region))
                 gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
 
@@ -627,11 +640,14 @@ class ChatCayTurnWorker(BaseTurnWorker):
                 moved = False
                 for retry in range(2):
                     slot_idx, dx, dy = self._find_empty_ground_slot(sct, full_screen, used_slots)
+                    if cancel_ev.is_set() or user32.GetForegroundWindow() != game_hwnd:
+                        return False
                     self.on_log(f"[Chặt Cây] Kéo {w_name} ({w_score:.2f}) → ô #{slot_idx + 1} ĐỒ DƯỚI ĐẤT")
-                    WinInput.drag_smooth(wx, wy, dx, dy)
+                    if not WinInput.drag_smooth(wx, wy, dx, dy, game_hwnd, cancel_ev):
+                        return False
                     used_slots.add(slot_idx)
                     if cancel_ev.wait(0.35):
-                        return
+                        return False
 
                     verify_raw = np.asarray(sct.grab(bag_region))
                     verify_gray = cv2.cvtColor(verify_raw, cv2.COLOR_BGRA2GRAY)
@@ -652,34 +668,38 @@ class ChatCayTurnWorker(BaseTurnWorker):
                     break
 
             # 3) Đóng túi đồ bằng ESC (chỉ khi túi chắc chắn đang mở)
+            if cancel_ev.is_set() or user32.GetForegroundWindow() != game_hwnd:
+                return False
             if self._is_bag_open(sct, bag_region, h, use_ms):
                 WinInput.press_key("esc")
                 cancel_ev.wait(0.35)
             self.on_log(f"[OK] Đã vứt {dropped_stacks} ô gỗ và đóng túi.")
+            return dropped_stacks > 0
         finally:
             self.dropping = False
-            self.drop_lock.release()
             if did_hide_hub and self.on_show_ui:
                 self.on_show_ui()
-            if game_hwnd:
-                time.sleep(0.12)
-                WinInput.focus_window(game_hwnd)
 
-    def test_drop_async(self) -> None:
-        """Run a standalone test wood-drop sequence (triggered by F10 or UI button)."""
-        if self.dropping:
-            return
+    def test_drop_async(self) -> tuple[bool, str]:
         if not self.wood_templates:
-            self.on_log("[LỖI] Chưa có mẫu gỗ (template_wood1.png / template_wood2.png)!")
-            return
+            return False, "Chưa có mẫu gỗ (template_wood1.png / template_wood2.png)!"
+        if self.is_running:
+            if self.stop_event.is_set():
+                return False, "Chặt Cây đang dừng."
+            if not self.dropping:
+                self._drop_test_requested.set()
+            return True, ""
+        return self._start_task(self._run_drop_test)
 
-        def _run_test():
-            time.sleep(0.35)  # Đợi nhả phím F10
+    def _run_drop_test(self) -> None:
+        self.on_log("[Chặt Cây] Bắt đầu Test Vứt Gỗ (F10)...")
+        if not self.stop_event.wait(0.35):
             with create_mss() as sct:
                 mon = get_chat_cay_monitor(sct, self.cfg)
-                self._handle_full_bag(sct, mon, self.cfg.get("multi_scale", False), cancel_ev=threading.Event())
+                self._handle_full_bag(sct, mon, self.cfg.get("multi_scale", False))
 
-        threading.Thread(target=_run_test, daemon=True).start()
+    def _cleanup(self) -> None:
+        self._drop_test_requested.clear()
 
     def get_roi_e(self, full_screen: dict, sct=None) -> dict:
         """Lấy đúng vùng quét [E] người dùng đã chọn, hoặc tự động co giãn bên phải cửa sổ FiveM."""
@@ -783,6 +803,11 @@ class ChatCayTurnWorker(BaseTurnWorker):
             self.capture_scan_preview(sct)
 
             while not self.stop_event.is_set():
+                if self._drop_test_requested.is_set():
+                    self._drop_test_requested.clear()
+                    self._run_drop_test()
+                    was_e_visible = False
+                    continue
                 t0 = time.perf_counter()
                 full_screen = get_chat_cay_monitor(sct, self.cfg)
                 w, h = full_screen["width"], full_screen["height"]
@@ -895,11 +920,11 @@ class ChatCayTurnWorker(BaseTurnWorker):
                             was_full_visible = True
                             if should_drop:
                                 self.on_log(f"[Chặt Cây] Phát hiện TÚI ĐỒ ĐÃ ĐẦY ({score_full:.2f})!")
-                                self.drop_count += 1
-                                self._handle_full_bag(sct, full_screen, multi_scale)
+                                if self._handle_full_bag(sct, full_screen, multi_scale):
+                                    self.drop_count += 1
+                                    self._emit_status("Đã vứt gỗ xong!", "#e67e22", score_e, score_full)
                                 last_full_time = time.perf_counter()
                                 was_e_visible = False
-                                self._emit_status("Đã vứt gỗ xong!", "#e67e22", score_e, score_full)
                         else:
                             full_miss_count += 1
                             if full_miss_count >= 2:

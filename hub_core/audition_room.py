@@ -480,7 +480,15 @@ class QueenDanceRoomHelper:
         return rx1 + lx + lw // 2, ry1 + ly + lh // 2
 
     # ───────────────────────── Vòng lặp ─────────────────────────
-    def step(self, full_bgr: np.ndarray, gx: int, gy: int, hwnd: Optional[int] = None) -> str:
+    def step(
+        self,
+        full_bgr: np.ndarray,
+        gx: int,
+        gy: int,
+        hwnd: Optional[int] = None,
+        *,
+        can_open: Optional[Callable[[], bool]] = None,
+    ) -> str:
         """1 bước kiểm tra sảnh. Trả về: none | wait_delay | pressed_e | joined | refreshed_list |
         clicked_ready | ready_wait | wrong_song_wait | left_room."""
         now = time.time()
@@ -491,13 +499,16 @@ class QueenDanceRoomHelper:
             return "none"
 
         self._want = None
-        result = self._step_inner(full_bgr, gx, gy, hwnd, now)
+        result = self._step_inner(full_bgr, gx, gy, hwnd, now, can_open)
         # Mục tiêu đang chờ đã biến mất (đổi màn hình) -> hủy hẹn giờ, lần sau thấy lại sẽ đếm lại 1-2s
         if self._pending is not None and self._pending["kind"] != self._want:
             self._pending = None
         return result
 
-    def _step_inner(self, bgr: np.ndarray, gx: int, gy: int, hwnd: Optional[int], now: float) -> str:
+    def _step_inner(
+        self, bgr: np.ndarray, gx: int, gy: int, hwnd: Optional[int], now: float,
+        can_open: Optional[Callable[[], bool]] = None,
+    ) -> str:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
         # ── NGOÀI SÂN (kiểm tra cực nhanh ~5ms trước): thấy [E] MỞ QUEEN DANCE màu vàng sáng -> chưa mở sảnh NUI ──
@@ -508,6 +519,8 @@ class QueenDanceRoomHelper:
                 self.ready_clicked_at = None
                 self.ready_confirmed = False
                 if self._due("open_e", now, "[E] mở Queen Dance"):
+                    if can_open is not None and not can_open():
+                        return "wait_delay"
                     press_e_key(hwnd=hwnd)
                     self.last_e_t = now
                     self.on_log(f"[Auto Phòng] Thấy [E] MỞ QUEEN DANCE (khớp {open_hit[4]:.2f}) -> đã nhấn E!")

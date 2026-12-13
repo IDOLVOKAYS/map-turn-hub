@@ -8,6 +8,7 @@ import random
 import threading
 import time
 import zlib
+from math import ceil
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -15,13 +16,31 @@ import cv2
 import numpy as np
 import pydirectinput
 
+from .audition_needs import (
+    DEFAULT_MEAL_HUD_REGION,
+    LOW_NEED,
+    MEAL_HUD_INTERVAL_SECONDS,
+    MEAL_HUD_SETTLE_SECONDS,
+    MEAL_PROGRESS_POLL_SECONDS,
+    MEAL_PROGRESS_REGION,
+    MEAL_SLOT_GAP_SECONDS,
+    MEAL_TARGET,
+    MEAL_WAIT_SECONDS,
+    MealHudRegion,
+    MealReading,
+    detect_meal_progress,
+    read_food_water,
+)
 from .audition_room import QueenDanceRoomHelper
 from .win32_utils import (
     BaseTurnWorker,
     create_mss,
     force_activate_window,
     grab_bgr,
+    grab_bgra,
+    hardware_key_tap,
     resolve_fivem_viewport,
+    scale_rect_1080,
     user32,
 )
 
@@ -277,17 +296,14 @@ ARROW_SYMBOLS = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
 OPPOSITE_DIR = {"up": "down", "down": "up", "left": "right", "right": "left"}
 
 SCALES = [0.48, 0.53, 0.60, 0.67, 0.75, 0.85, 0.93, 1.00, 1.08, 1.17, 1.25, 1.33, 1.50, 1.67, 1.85, 2.00]
-_SCALED_SPACE_TMPLS = [
-    (
-        sc,
-        cv2.resize(
-            SPACE_TMPL,
-            (max(12, int(round(SPACE_TMPL.shape[1] * sc))), max(5, int(round(SPACE_TMPL.shape[0] * sc)))),
-            interpolation=cv2.INTER_AREA if sc <= 1.0 else cv2.INTER_LINEAR,
-        ),
+_SCALED_SPACE_TMPLS = {
+    sc: cv2.resize(
+        SPACE_TMPL,
+        (max(12, int(round(SPACE_TMPL.shape[1] * sc))), max(5, int(round(SPACE_TMPL.shape[0] * sc)))),
+        interpolation=cv2.INTER_AREA if sc <= 1.0 else cv2.INTER_LINEAR,
     )
     for sc in SCALES
-]
+}
 
 _BALL_KERNEL_CACHE: dict[int, np.ndarray] = {}
 
@@ -661,12 +677,15 @@ def release_all_dance_keys() -> None:
             pass
 
 
-def tap_key(key_name: str, hold: float = ARROW_HOLD_SEC, hwnd: Optional[int] = None) -> None:
-    if hwnd and user32.GetForegroundWindow() != hwnd:
-        force_activate_window(hwnd, wait_sec=0.015)
+def tap_key(key_name: str, hold: float = ARROW_HOLD_SEC, hwnd: Optional[int] = None) -> bool:
+    if hwnd and not _is_fivem_foreground(hwnd):
+        return False
     _send_dance_key(key_name, is_up=False)
-    time.sleep(hold)
-    _send_dance_key(key_name, is_up=True)
+    try:
+        time.sleep(hold)
+    finally:
+        _send_dance_key(key_name, is_up=True)
+    return True
 
 
 def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int, expected_scale: float = 1.0):
@@ -677,7 +696,8 @@ def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int, ex
     # Chỉ dò các tỷ lệ hợp lý quanh độ phân giải thực của FiveM (loại bỏ hoàn toàn bắt nhầm icon nhỏ 0.48x ở minimap/menu!)
     min_sc = max(0.46, expected_scale * 0.72)
     max_sc = min(2.10, expected_scale * 1.35)
-    candidates = [item for item in _SCALED_SPACE_TMPLS if min_sc <= item[0] <= max_sc] or _SCALED_SPACE_TMPLS
+    candidates = [item for item in _SCALED_SPACE_TMPLS.items() if min_sc <= item[0] <= max_sc]
+    candidates = candidates or _SCALED_SPACE_TMPLS.items()
     ordered = sorted(candidates, key=lambda item: abs(item[0] - expected_scale))
 
     for sc, tmpl in ordered:
@@ -720,27 +740,23 @@ def locate_audition_widget(gray_roi: np.ndarray, roi_left: int, roi_top: int, ex
     }
 
 
-def refresh_target_x(sct, widget: dict, scan_left: int, scan_right: int) -> bool:
+def refresh_target_x(sct, widget: dict, scan_left: int, scan_right: int, game_top: int, game_bottom: int) -> bool:
     """
     Cập nhật lại tọa độ X/Y chính xác của chữ SPACE (kể cả khi thanh Audition vừa trượt hiệu ứng lên)
     và trả về True nếu thanh Audition thực sự đang hiển thị, False nếu đã biến mất / bắt nhầm.
     """
     sc = widget["scale"]
-    tmpl = cv2.resize(
-        SPACE_TMPL,
-        (max(12, int(round(SPACE_TMPL.shape[1] * sc))), max(5, int(round(SPACE_TMPL.shape[0] * sc)))),
-        interpolation=cv2.INTER_AREA if sc <= 1.0 else cv2.INTER_LINEAR,
-    )
+    tmpl = _SCALED_SPACE_TMPLS[sc]
     th, tw = tmpl.shape[:2]
-    top = max(0, widget["space_y"] - max(20, int(42 * sc)))
-    height = max(th + 24, int(84 * sc))
-    reg = {"left": scan_left, "top": top, "width": max(tw + 16, scan_right - scan_left), "height": height}
-    bgr = grab_bgr(sct, reg)
-    if bgr is None:
+    top = max(game_top, widget["space_y"] - max(20, int(42 * sc)))
+    height = min(game_bottom - top, max(th + 24, int(84 * sc)))
+    width = scan_right - scan_left
+    if height < th or width < tw:
         return False
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    if gray.shape[0] < th or gray.shape[1] < tw:
+    bgra = grab_bgra(sct, {"left": scan_left, "top": top, "width": width, "height": height})
+    if bgra is None:
         return False
+    gray = cv2.cvtColor(bgra, cv2.COLOR_BGRA2GRAY)
     res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
     _, max_val, _, max_loc = cv2.minMaxLoc(res)
     if max_val >= 0.70:
@@ -761,9 +777,21 @@ def classify_single_arrow(binary_crop: np.ndarray):
         k: float(cv2.matchTemplate(resized, tmpl, cv2.TM_CCOEFF_NORMED)[0, 0])
         for k, tmpl in ARROW_TEMPLATES.items()
     }
+    # Dự phòng giữ nguyên tỉ lệ khung hình (chống méo mũi tên ở 720p / viền khử răng cưa)
+    side = max(h, w)
+    if side > 0 and abs(h - w) >= 2:
+        pad_canvas = np.zeros((side, side), dtype=np.uint8)
+        yo, xo = (side - h) // 2, (side - w) // 2
+        pad_canvas[yo : yo + h, xo : xo + w] = binary_crop
+        padded_20 = cv2.resize(pad_canvas, (20, 20), interpolation=cv2.INTER_AREA)
+        for k, tmpl in ARROW_TEMPLATES.items():
+            sc_p = float(cv2.matchTemplate(padded_20, tmpl, cv2.TM_CCOEFF_NORMED)[0, 0])
+            if sc_p > scores[k]:
+                scores[k] = sc_p
+
     best_dir = max(scores, key=scores.get)
     best_score = scores[best_dir]
-    if best_score < 0.56:
+    if best_score < 0.54:
         return None, best_score
 
     top_mass = int((binary_crop[: h // 2, :] > 0).sum())
@@ -794,7 +822,11 @@ def detect_arrows_with_red_reverse(arrow_bgr: np.ndarray, scale: float = 1.0):
     cmax = np.maximum(np.maximum(r, g), b)
     cmin = np.minimum(np.minimum(r, g), b)
 
-    bright_white = ((gray > 170) & ((cmax - cmin) < 72)).astype(np.uint8) * 255
+    # Tương phản cục bộ thích ứng: bắt nhạy mũi tên trắng trên Reshade/NVE tối mà vẫn triệt tiêu mây/tuyết sáng nền sau
+    k_bg = max(15, int(round(27 * scale)) | 1)
+    local_bg = cv2.GaussianBlur(gray, (k_bg, k_bg), 0).astype(np.int16)
+    dyn_thr = np.maximum(148, local_bg + 38)
+    bright_white = ((gray.astype(np.int16) >= dyn_thr) & ((cmax - cmin) < 78)).astype(np.uint8) * 255
 
     min_dim = max(5, int(round(10 * scale)))
     max_dim = max(20, int(round(36 * scale)))
@@ -825,9 +857,9 @@ def detect_arrows_with_red_reverse(arrow_bgr: np.ndarray, scale: float = 1.0):
 
         bg_med = float(np.median(bg_gray))
         fg_med = float(np.median(fg_gray))
-        if bg_med > 138.0 or (fg_med - bg_med) < 75.0:
+        if bg_med > 142.0 or (fg_med - bg_med) < 62.0:
             continue
-        if float((bg_gray < min(145.0, fg_med - 65.0)).mean()) < 0.65:
+        if float((bg_gray < min(148.0, fg_med - 55.0)).mean()) < 0.62:
             continue
 
         raw_dir, _ = classify_single_arrow(bright_white[y : y + h, x : x + w])
@@ -841,7 +873,8 @@ def detect_arrows_with_red_reverse(arrow_bgr: np.ndarray, scale: float = 1.0):
         rg_med = float(np.median(bg_r - bg_g))
         rb_med = float(np.median(bg_r - bg_b))
 
-        is_red = (r_med >= 95.0) and (rg_med >= 45.0) and (rb_med >= 38.0)
+        # Tách biệt tuyệt đối nút ĐỎ đảo chiều (R>>B, R>>G) với nút Hồng/Tím thường (B gần R)
+        is_red = (r_med >= 85.0) and (rg_med >= 40.0) and (rb_med >= 35.0) and (rb_med >= rg_med * 0.55)
         final_dir = OPPOSITE_DIR[raw_dir] if is_red else raw_dir
 
         detected.append((x + w * 0.5, y + h * 0.5, raw_dir, final_dir, is_red))
@@ -895,14 +928,24 @@ def detect_ball_x_in_strip(strip_bgr: np.ndarray, scale: float = 1.0):
     if band.shape[1] <= 2 * margin:
         return None, 0.0
     valid = band[:, margin:-margin]
-    max_val = float(valid.max())
+    col_prof = valid.max(axis=0)
+    max_val = float(col_prof.max())
 
     area_factor = (r_outer / 11.0) ** 2
-    if max_val < 11500.0 * area_factor:
+    med_val = float(np.median(col_prof))
+    if max_val < 9800.0 * area_factor or (max_val - med_val) < 7200.0 * area_factor:
         return None, max_val
 
-    _, best_col = np.unravel_index(int(np.argmax(valid)), valid.shape)
-    return margin + int(best_col), max_val
+    best_col = int(np.argmax(col_prof))
+    sub_dx = 0.0
+    if 0 < best_col < len(col_prof) - 1:
+        v_l = float(col_prof[best_col - 1])
+        v_m = float(col_prof[best_col])
+        v_r = float(col_prof[best_col + 1])
+        denom = v_l - 2.0 * v_m + v_r
+        if abs(denom) > 1e-5:
+            sub_dx = max(-0.5, min(0.5, 0.5 * (v_l - v_r) / denom))
+    return float(margin + best_col + sub_dx), max_val
 
 
 def format_arrow_details(details) -> str:
@@ -929,14 +972,29 @@ class AuditionTurnWorker(BaseTurnWorker):
         on_log: Callable[[str], None],
         on_status: Callable[[str, str, str], None],
         get_hub_hwnd: Optional[Callable[[], int]] = None,
+        can_use_meal_slot: Optional[Callable[[int], bool]] = None,
+        on_meal_values: Optional[Callable[[Optional[MealReading]], None]] = None,
     ):
         super().__init__(on_log, on_status)
         self.get_hub_hwnd = get_hub_hwnd
+        self.can_use_meal_slot = can_use_meal_slot
+        self.on_meal_values = on_meal_values
         self.space_lead_px = 3.0
         self.limit_12key_50pct = False
         self.auto_room = True
         self.auto_room_mode = "join"  # "join" (vào phòng Anesthesia có sẵn + Sẵn sàng) | "host" (tạo phòng mới)
         self.auto_room_players = 1
+        self.auto_eat_drink = True
+        self.meal_hud_region: MealHudRegion | None = None
+        self._meal_until = 0.0
+        self._next_meal_hud_at = 0.0
+        self._next_meal_key_at = 0.0
+        self._next_meal_progress_at = 0.0
+        self._last_meal_progress_at: float | None = None
+        self._meal_action_finished = False
+        self._meal_slots: list[int] = []
+        self._meal_refill_slots: set[int] = set()
+        self._meal_verified_slots: set[int] = set()
         self.debug_request = threading.Event()
         self.route_count = 0
         self.debug_dir = Path(__file__).resolve().parent.parent / "audition"
@@ -954,23 +1012,170 @@ class AuditionTurnWorker(BaseTurnWorker):
         self.debug_request.set()
 
     def _press_arrow_list(self, arrows: list[str], hwnd: Optional[int] = None) -> bool:
-        if hwnd and user32.GetForegroundWindow() != hwnd:
-            force_activate_window(hwnd, wait_sec=0.02)
         hold = 0.022 if len(arrows) >= 9 else ARROW_HOLD_SEC
         gap = 0.020 if len(arrows) >= 9 else ARROW_GAP_SEC
 
         for idx, key_name in enumerate(arrows):
-            if self.stop_event.is_set():
+            if self.stop_event.is_set() or not tap_key(key_name, hold=hold, hwnd=hwnd):
                 return False
-            tap_key(key_name, hold=hold)
-            if idx + 1 < len(arrows):
-                time.sleep(gap)
+            if idx + 1 < len(arrows) and self.stop_event.wait(gap):
+                return False
         return True
 
     def _cleanup(self) -> None:
         release_all_dance_keys()
 
+    def _read_meal_hud(self, frame: Optional[np.ndarray]) -> Optional[MealReading]:
+        values = None
+        if frame is not None:
+            try:
+                region = self.meal_hud_region or DEFAULT_MEAL_HUD_REGION
+                values = read_food_water(frame, self.stop_event, region)
+            except OSError as exc:
+                self.on_log(f"[Audition] Không mở được bộ đọc chỉ số ăn/uống: {exc}")
+        if self.on_meal_values is not None and not self.stop_event.is_set():
+            self.on_meal_values(values)
+        return values
+
+    def _update_meal_refills(self, values: Optional[MealReading]) -> None:
+        self._meal_verified_slots.clear()
+        for slot, value in enumerate(values or (), start=1):
+            if value is None:
+                continue
+            self._meal_verified_slots.add(slot)
+            target = MEAL_TARGET if slot in self._meal_refill_slots else LOW_NEED
+            if value < target:
+                self._meal_refill_slots.add(slot)
+            else:
+                self._meal_refill_slots.discard(slot)
+
+    def _can_open_queen_dance(self, frame: np.ndarray, hwnd: int) -> bool:
+        if self.stop_event.is_set() or not self.auto_room:
+            return False
+        if not self.auto_eat_drink:
+            return True
+        if detect_meal_progress(frame):
+            self.on_status("Đang đợi dùng vật phẩm xong…", "#fbbf24", "Tạm dừng mở Queen Dance")
+            return False
+        values = self._read_meal_hud(frame)
+        if self.stop_event.is_set() or not self.auto_room or not _is_fivem_foreground(hwnd):
+            return False
+        if not self.auto_eat_drink:
+            self._meal_refill_slots.clear()
+            return True
+        self._update_meal_refills(values)
+        if not self._meal_refill_slots:
+            return True
+        if not self._meal_verified_slots.intersection(self._meal_refill_slots):
+            self.on_status("Đang chờ đọc lại đồ ăn/nước…", "#fbbf24", f"Mốc ăn/uống: {MEAL_TARGET}")
+            return False
+
+        food, water = (str(value) if value is not None else "?" for value in values)
+        now = time.monotonic()
+        self._meal_until = now + MEAL_WAIT_SECONDS
+        self._next_meal_hud_at = now + MEAL_HUD_INTERVAL_SECONDS
+        self._next_meal_key_at = now
+        self._next_meal_progress_at = now
+        self._last_meal_progress_at = None
+        self._meal_action_finished = False
+        self._meal_slots = sorted(self._meal_refill_slots)
+        self.on_log(f"[Audition] Đồ ăn {food} | Nước {water} → đọc lại HUD mỗi {MEAL_HUD_INTERVAL_SECONDS:.0f}s.")
+        return False
+
+    def _watch_meal_progress(self, now: float, capture_progress: Callable[[], Optional[np.ndarray]]) -> None:
+        if now < self._next_meal_progress_at:
+            return
+        self._next_meal_progress_at = now + MEAL_PROGRESS_POLL_SECONDS
+        image = capture_progress()
+        if image is None:
+            return
+        if detect_meal_progress(image, cropped=True):
+            self._last_meal_progress_at = now
+            self._meal_action_finished = False
+        elif self._last_meal_progress_at is not None and now - self._last_meal_progress_at >= MEAL_HUD_SETTLE_SECONDS:
+            self._last_meal_progress_at = None
+            self._meal_action_finished = True
+            self._next_meal_hud_at = now
+
+    def _tick_meal_pause(
+        self,
+        hwnd: int,
+        now: float,
+        capture_hud: Callable[[], Optional[np.ndarray]],
+        capture_progress: Callable[[], Optional[np.ndarray]],
+    ) -> bool:
+        if not (self.auto_eat_drink and self.auto_room):
+            self._meal_until = 0.0
+            self._meal_slots.clear()
+            self._meal_refill_slots.clear()
+            self._meal_verified_slots.clear()
+            return False
+        if not self._meal_until:
+            return False
+        self._watch_meal_progress(now, capture_progress)
+        watching_action = self._last_meal_progress_at is not None or self._meal_action_finished
+        if now >= self._next_meal_hud_at and (now < self._meal_until or watching_action):
+            self._next_meal_hud_at = now + MEAL_HUD_INTERVAL_SECONDS
+            values = self._read_meal_hud(capture_hud())
+            if self.stop_event.is_set() or not self.auto_eat_drink or not self.auto_room:
+                return True
+            self._update_meal_refills(values)
+            if values is None:
+                self._next_meal_key_at = max(self._next_meal_key_at, self._next_meal_hud_at)
+            else:
+                self._meal_slots = [slot for slot in self._meal_slots if slot in self._meal_refill_slots]
+            now = time.monotonic()
+            if self._meal_action_finished and values is not None:
+                if not self._meal_refill_slots:
+                    self._meal_action_finished = False
+                    self._meal_until = 0.0
+                    return False
+                if self._meal_verified_slots.intersection(self._meal_refill_slots):
+                    self._meal_action_finished = False
+                    if not self._meal_verified_slots.intersection(self._meal_slots):
+                        self._meal_slots = sorted(self._meal_refill_slots)
+                    # The HUD sample predates OCR. Check the live progress bar again before the next key.
+                    self._next_meal_progress_at = now
+                    self._next_meal_key_at = now
+                    self._meal_until = now + MEAL_WAIT_SECONDS
+                    return True
+
+        if watching_action:
+            self.on_status("Đang chờ dùng vật phẩm…", "#fbbf24", f"Mở phòng khi các chỉ số đang bù đạt {MEAL_TARGET}")
+            return True
+
+        if now >= self._meal_until:
+            self._meal_until = 0.0
+            self._meal_slots.clear()
+            return False
+
+        slot = next((slot for slot in self._meal_slots if slot in self._meal_verified_slots), None)
+        if (
+            slot is not None and now >= self._next_meal_key_at
+            and not self.stop_event.is_set() and _is_fivem_foreground(hwnd)
+        ):
+            self._meal_slots.remove(slot)
+            action = "ăn" if slot == 1 else "uống"
+            if self.can_use_meal_slot is not None and not self.can_use_meal_slot(slot):
+                self.on_log(f"[Audition] Phím [{slot}] đang là phím nóng Hub. Bạn có thể {action} thủ công.")
+            elif hardware_key_tap(0x30 + slot, 0x01 + slot, hold=0.07):
+                self.on_log(f"[Audition] Đã nhấn [{slot}] để {action}.")
+            else:
+                self.on_log(f"[Audition] Gửi phím [{slot}] để {action} chưa thành công.")
+            self._next_meal_key_at = time.monotonic() + MEAL_SLOT_GAP_SECONDS
+            self._meal_until = max(self._meal_until, self._next_meal_key_at)
+
+        next_check = min(self._next_meal_hud_at, self._meal_until)
+        self.on_status("Đang chờ ăn/uống…", "#fbbf24", f"Đọc lại HUD sau {max(0, ceil(next_check - now))}s")
+        return True
+
     def _run(self) -> None:
+        self._meal_until = 0.0
+        self._meal_slots.clear()
+        self._meal_refill_slots.clear()
+        self._meal_verified_slots.clear()
+        self._last_meal_progress_at = None
+        self._meal_action_finished = False
         with create_mss() as sct:
             vp0 = resolve_fivem_viewport(sct)
             hwnd = vp0["hwnd"]
@@ -987,6 +1192,7 @@ class AuditionTurnWorker(BaseTurnWorker):
             self.on_status("Đang dò khung Audition...", "#2ecc71", f"Route: {self.route_count} | Space sớm: {self.space_lead_px:+.1f}px")
 
             widget = None
+            widget_viewport = None
             widget_locked_at = 0.0
             last_widget_verify = 0.0
             verify_fail_streak = 0
@@ -1026,12 +1232,29 @@ class AuditionTurnWorker(BaseTurnWorker):
                         cv2.imwrite(str(out_path), dbg)
                         self.on_log(f"[DEBUG] Đã lưu {out_path.name} ({dbg.shape[1]}x{dbg.shape[0]})")
 
-                now = time.time()
+                viewport = (hwnd, gx, gy, gw, gh)
+                if viewport != widget_viewport:
+                    widget = None
+                    widget_viewport = viewport
+                if not hwnd or not _is_fivem_foreground(hwnd):
+                    widget = None
+                    self.on_status("Đang chờ FiveM ở cửa sổ hiện tại…", "#fbbf24", "")
+                    self.stop_event.wait(0.10)
+                    continue
+
+                now = time.monotonic()
 
                 # PHA 1: Dò tìm khung Audition ở vùng giữa-dưới màn hình (không quét nhầm minimap/chat ở góc!)
                 if widget is None:
+                    if self._tick_meal_pause(
+                        hwnd, now,
+                        lambda: grab_bgr(sct, vp),
+                        lambda: grab_bgr(sct, scale_rect_1080(vp, *MEAL_PROGRESS_REGION)),
+                    ):
+                        self.stop_event.wait(0.15)
+                        continue
                     if now - last_idle_scan < 0.08:
-                        time.sleep(0.015)
+                        self.stop_event.wait(0.08 - (now - last_idle_scan))
                         continue
                     last_idle_scan = now
 
@@ -1041,28 +1264,26 @@ class AuditionTurnWorker(BaseTurnWorker):
                         "width": int(gw * 0.56),
                         "height": int(gh * 0.50),
                     }
-                    bgr = grab_bgr(sct, sub_reg)
-                    if bgr is not None:
+                    bgra = grab_bgra(sct, sub_reg)
+                    if bgra is not None:
                         widget = locate_audition_widget(
-                            cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sub_reg["left"], sub_reg["top"], exp_sc
+                            cv2.cvtColor(bgra, cv2.COLOR_BGRA2GRAY), sub_reg["left"], sub_reg["top"], exp_sc
                         )
 
                     if widget is not None:
                         # Đợi ngắn 120ms cho hiệu ứng trượt mở bảng Audition đứng yên hẳn rồi canh lại tâm X/Y chuẩn xác!
-                        time.sleep(0.12)
+                        if self.stop_event.wait(0.12):
+                            break
                         sc = widget["scale"]
                         s_left = max(gx, widget["target_x"] - int(180 * sc))
                         s_right = min(gx + gw, widget["target_x"] + int(140 * sc))
-                        if not refresh_target_x(sct, widget, s_left, s_right):
+                        if not refresh_target_x(sct, widget, s_left, s_right, gy, gy + gh):
                             # Nếu chỉ là khung hình lướt qua tạm thời -> hủy khóa để dò tiếp, không bị kẹt!
                             widget = None
                             continue
 
-                        if hwnd and user32.GetForegroundWindow() != hwnd:
-                            force_activate_window(hwnd, wait_sec=0.02)
-
                         self.room_helper.on_dance_started()
-                        widget_locked_at = time.time()
+                        widget_locked_at = time.monotonic()
                         last_widget_verify = widget_locked_at
                         verify_fail_streak = 0
                         ui_center_x = int(round(widget["target_x"] - 43.5 * sc))
@@ -1103,7 +1324,10 @@ class AuditionTurnWorker(BaseTurnWorker):
                         full_bgr = grab_bgr(sct, {"left": gx, "top": gy, "width": gw, "height": gh})
                         if full_bgr is not None:
                             if self.auto_room_mode == "join":
-                                r_act = self.room_helper.step(full_bgr, gx, gy, hwnd=hwnd)
+                                r_act = self.room_helper.step(
+                                    full_bgr, gx, gy, hwnd=hwnd,
+                                    can_open=lambda: self._can_open_queen_dance(full_bgr, hwnd),
+                                )
                                 if r_act == "none":
                                     # Nếu đang ở tab trống 'Bạn chưa tham gia phòng' (có nút xanh TÌM PHÒNG) -> bấm TÌM PHÒNG về danh sách phòng
                                     full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY)
@@ -1114,7 +1338,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                         self.room_helper.on_dance_ended()
                                         nui_mouse_click(gx + tim_cx, gy + tim_cy, hwnd=hwnd)
                                         self.on_log("[Auto Phòng] Chuyển qua Danh Sách Phòng (TÌM PHÒNG)...")
-                                        next_room_action_at = time.time() + 0.75
+                                        next_room_action_at = time.monotonic() + 0.75
                                     else:
                                         next_room_action_at = now + 0.25
                                 else:
@@ -1135,9 +1359,13 @@ class AuditionTurnWorker(BaseTurnWorker):
                             else:
                                 kind = act["action"]
                                 if kind == "press_e_arcade":
-                                    tap_key("e", hold=0.06, hwnd=hwnd)
+                                    if not self._can_open_queen_dance(full_bgr, hwnd):
+                                        next_room_action_at = time.monotonic() + 0.5
+                                        continue
+                                    if not tap_key("e", hold=0.06, hwnd=hwnd):
+                                        continue
                                     song_scroll_step = 0
-                                    next_room_action_at = time.time() + 1.50
+                                    next_room_action_at = time.monotonic() + 1.50
                                     self.on_log("[Phòng Nhảy] Thấy [E] MỞ QUEEN DANCE -> Đã nhấn E mở sảnh!")
                                     self.on_status(
                                         "Đã nhấn [E] mở Queen Dance...",
@@ -1146,7 +1374,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                     )
                                 elif kind == "create_room":
                                     nui_mouse_click(act["x"], act["y"], hwnd=hwnd)
-                                    last_tao_phong_at = time.time()
+                                    last_tao_phong_at = time.monotonic()
                                     song_scroll_step = 0
                                     next_room_action_at = last_tao_phong_at + 1.50
                                     self.on_log("[Phòng Nhảy] Đã bấm TẠO PHÒNG!")
@@ -1158,15 +1386,15 @@ class AuditionTurnWorker(BaseTurnWorker):
                                 elif kind == "find_room":
                                     nui_mouse_click(act["x"], act["y"], hwnd=hwnd)
                                     song_scroll_step = 0
-                                    next_room_action_at = time.time() + 1.40
+                                    next_room_action_at = time.monotonic() + 1.40
                                     self.on_log("[Phòng Nhảy] Chuyển qua Danh Sách Phòng (TÌM PHÒNG)...")
                                 elif kind == "scroll_sidebar_up":
                                     nui_wheel_scroll(act["x"], act["y"], notches_delta=8)
-                                    next_room_action_at = time.time() + 0.50
+                                    next_room_action_at = time.monotonic() + 0.50
                                 elif kind == "open_song_dropdown":
                                     nui_mouse_click(act["x"], act["y"], hwnd=hwnd)
                                     song_scroll_step = 0
-                                    next_room_action_at = time.time() + 1.25
+                                    next_room_action_at = time.monotonic() + 1.25
                                     self.on_log("[Phòng Nhảy] Mở danh sách BÀI HÁT...")
                                     self.on_status(
                                         "Đang mở danh sách BÀI HÁT...",
@@ -1184,7 +1412,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                         song_scroll_step += 1
                                         if song_scroll_step > 16:
                                             song_scroll_step = 0
-                                    next_room_action_at = time.time() + 0.28
+                                    next_room_action_at = time.monotonic() + 0.28
                                     self.on_status(
                                         f"Đang cuộn tìm bài Anesthesia (bước {song_scroll_step})...",
                                         "#38bdf8",
@@ -1193,7 +1421,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                 elif kind == "pick_anesthesia":
                                     nui_mouse_click(act["x"], act["y"], hwnd=hwnd)
                                     song_scroll_step = 0
-                                    next_room_action_at = time.time() + 1.45
+                                    next_room_action_at = time.monotonic() + 1.45
                                     self.on_log("[Phòng Nhảy] Đã tìm thấy & chọn đúng bài: Anesthesia — NCS!")
                                     self.on_status(
                                         "Đã chọn bài Anesthesia — NCS!",
@@ -1211,7 +1439,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                 elif kind == "start_game":
                                     nui_mouse_click(act["x"], act["y"], hwnd=hwnd)
                                     song_scroll_step = 0
-                                    next_room_action_at = time.time() + 2.40
+                                    next_room_action_at = time.monotonic() + 2.40
                                     self.on_log(
                                         f"[Phòng Nhảy] Đủ {act['ready']}/{act['target']} người sẵn sàng "
                                         f"(Anesthesia) -> Bấm BẮT ĐẦU!"
@@ -1233,7 +1461,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                 # Watchdog định kỳ mỗi 0.55s: vừa tự nắn lại tọa độ Y nếu UI dịch chuyển, vừa phát hiện hết bài ngay lập tức!
                 if now - last_widget_verify >= 0.55:
                     last_widget_verify = now
-                    if refresh_target_x(sct, widget, strip_left, strip_right):
+                    if refresh_target_x(sct, widget, strip_left, strip_right, gy, gy + gh):
                         verify_fail_streak = 0
                     else:
                         verify_fail_streak += 1
@@ -1281,19 +1509,19 @@ class AuditionTurnWorker(BaseTurnWorker):
                 # Chuyển giao sang route mới (có cơ chế tự mở khóa nếu quá 2.8s mà đã sang bài/lượt mới)
                 if waiting_next_route:
                     if now - space_pressed_at < 0.18:
-                        time.sleep(0.004)
+                        self.stop_event.wait(0.004)
                         continue
 
                     if (ball_x is not None and ball_x < widget["target_x"] - int(40 * sc)) or (now - space_pressed_at > 2.8):
-                        refresh_target_x(sct, widget, strip_left, strip_right)
+                        refresh_target_x(sct, widget, strip_left, strip_right, gy, gy + gh)
                         waiting_next_route = False
                         arrows_done_this_route = False
                         should_fail_this_route = False
                         pending_seq = None
-                        route_ready_after = time.time() + ROUND_SETTLE_SEC
+                        route_ready_after = time.monotonic() + ROUND_SETTLE_SEC
                         ball_vel = 0.0
                     else:
-                        time.sleep(0.004)
+                        self.stop_event.wait(0.004)
                         continue
 
                 # Kiểm tra lượt đầu tiên (đợi qua 3-2-1 + delay 0.22s; tự mở khóa sau 3.1s phòng khi bi ở mép trái tối màu)
@@ -1301,14 +1529,14 @@ class AuditionTurnWorker(BaseTurnWorker):
                     countdown_elapsed = (now - widget_locked_at) >= 3.1
                     if not countdown_elapsed:
                         if ball_x is None:
-                            time.sleep(0.008)
+                            self.stop_event.wait(0.008)
                             continue
                         if first_route_ball_start_x is None:
                             first_route_ball_start_x = ball_x
                         moved = (ball_x - first_route_ball_start_x) >= max(2, int(2.5 * sc))
                         already_mid_bar = ball_x > (strip_left + int(50 * sc))
                         if not (moved or already_mid_bar):
-                            time.sleep(0.005)
+                            self.stop_event.wait(0.005)
                             continue
                     if first_route_moving_since is None:
                         first_route_moving_since = now
@@ -1337,10 +1565,10 @@ class AuditionTurnWorker(BaseTurnWorker):
                                 ui_center_x = int(round(arr_left + local_arr_cx))
                             if pending_seq != details:
                                 pending_seq = details
-                                time.sleep(0.020)
+                                self.stop_event.wait(0.020)
                                 continue
 
-                            refresh_target_x(sct, widget, strip_left, strip_right)
+                            refresh_target_x(sct, widget, strip_left, strip_right, gy, gy + gh)
                             arrows_log = format_arrow_details(details)
                             red_cnt = sum(1 for _, _, is_r in details if is_r)
                             red_tag = f" ({red_cnt} ĐỎ)" if red_cnt else ""
@@ -1377,7 +1605,8 @@ class AuditionTurnWorker(BaseTurnWorker):
                                     continue
 
                                 if ball_x is not None and ball_x < widget["target_x"] - int(80 * sc):
-                                    time.sleep(0.160)
+                                    if self.stop_event.wait(0.160):
+                                        break
                                     rem_bgr = grab_bgr(sct, arr_reg)
                                     _, rem_details, _ = detect_arrows_with_red_reverse(rem_bgr, sc)
                                     if rem_details == details:
@@ -1396,9 +1625,10 @@ class AuditionTurnWorker(BaseTurnWorker):
                     if should_fail_this_route:
                         fail_trigger_x = target_x - fail_space_offset_px * sc
                         if ball_x >= fail_trigger_x:
-                            tap_key("space", hold=SPACE_HOLD_SEC, hwnd=hwnd)
+                            if self.stop_event.is_set() or not tap_key("space", hold=SPACE_HOLD_SEC, hwnd=hwnd):
+                                continue
                             self.route_count += 1
-                            self.on_log(f" -> [GIẢ MISS SPACE] Bi X={ball_x} / Đích X={target_x}")
+                            self.on_log(f" -> [GIẢ MISS SPACE] Bi X={ball_x:.1f} / Đích X={target_x}")
                             self.on_status(
                                 "Đã khóa khung Audition - Đang nhảy!",
                                 "#2ecc71",
@@ -1409,29 +1639,30 @@ class AuditionTurnWorker(BaseTurnWorker):
                             arrows_done_this_route = False
                             should_fail_this_route = False
                             pending_seq = None
-                            space_pressed_at = time.time()
+                            space_pressed_at = time.monotonic()
                             continue
                     else:
                         dynamic_lead = self.space_lead_px * sc + min(10.0 * sc, max(0.0, ball_vel * 0.008))
                         trigger_x = target_x - dynamic_lead
 
                         if trigger_x <= ball_x <= target_x + max(8, int(16 * sc)):
-                            tap_key("space", hold=SPACE_HOLD_SEC, hwnd=hwnd)
+                            if self.stop_event.is_set() or not tap_key("space", hold=SPACE_HOLD_SEC, hwnd=hwnd):
+                                continue
                             self.route_count += 1
                             err_px = ball_x - target_x
                             self.on_log(
-                                f" -> [SPACE!] Route #{self.route_count} | lệch {err_px:+d}px, v={ball_vel:.0f}px/s"
+                                f" -> [SPACE!] Route #{self.route_count} | lệch {err_px:+.1f}px, v={ball_vel:.0f}px/s"
                             )
                             self.on_status(
                                 "Đã khóa khung Audition - Đang nhảy!",
                                 "#2ecc71",
-                                f"Route: {self.route_count} | Lệch gần nhất: {err_px:+d}px | Space sớm: {self.space_lead_px:+.1f}px",
+                                f"Route: {self.route_count} | Lệch gần nhất: {err_px:+.1f}px | Space sớm: {self.space_lead_px:+.1f}px",
                             )
                             is_first_route_of_session = False
                             waiting_next_route = True
                             arrows_done_this_route = False
                             pending_seq = None
-                            space_pressed_at = time.time()
+                            space_pressed_at = time.monotonic()
                             continue
 
                         if ball_x > target_x + max(10, int(18 * sc)):
@@ -1439,7 +1670,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                             waiting_next_route = True
                             arrows_done_this_route = False
                             pending_seq = None
-                            space_pressed_at = time.time()
+                            space_pressed_at = time.monotonic()
                             continue
 
-                time.sleep(0.001)
+                self.stop_event.wait(0.001)
