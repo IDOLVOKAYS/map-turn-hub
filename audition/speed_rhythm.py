@@ -172,35 +172,11 @@ def find_fivem_window():
 def get_game_rect(hwnd):
     if hwnd and user32.IsWindow(hwnd) and not user32.IsIconic(hwnd):
         r = wintypes.RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(r))
         pt = wintypes.POINT(0, 0)
-        user32.ClientToScreen(hwnd, ctypes.byref(pt))
-        if r.right > 300 and r.bottom > 200:
+        if (user32.GetClientRect(hwnd, ctypes.byref(r)) and r.right > 300 and r.bottom > 200
+                and user32.ClientToScreen(hwnd, ctypes.byref(pt))):
             return pt.x, pt.y, r.right, r.bottom
-    return (
-        user32.GetSystemMetrics(76),
-        user32.GetSystemMetrics(77),
-        user32.GetSystemMetrics(78),
-        user32.GetSystemMetrics(79),
-    )
-
-
-def ensure_fivem_focused(hwnd):
-    if not hwnd or not user32.IsWindow(hwnd):
-        return
-    fg = user32.GetForegroundWindow()
-    if fg == hwnd:
-        return
-    cur_tid = kernel32.GetCurrentThreadId()
-    fg_tid = user32.GetWindowThreadProcessId(fg, None)
-    if fg_tid and cur_tid != fg_tid:
-        user32.AttachThreadInput(cur_tid, fg_tid, True)
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)
-    user32.BringWindowToTop(hwnd)
-    user32.SetForegroundWindow(hwnd)
-    if fg_tid and cur_tid != fg_tid:
-        user32.AttachThreadInput(cur_tid, fg_tid, False)
+    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
 def grab_bgr(sct, region):
@@ -253,27 +229,39 @@ _CHUBBY_LEFT_16 = cv2.flip(_CHUBBY_RIGHT_16, 1)
 
 
 def _classify_mid_red_arrow(patch_bgr: np.ndarray) -> str:
-    """Phân biệt mũi tên trắng ← hay → bên trong nốt ĐỎ có vòng trên làn giữa."""
+    """Phân biệt mũi tên trắng ← hay → bên trong nốt ĐỎ có vòng trên làn giữa (dùng min(G,B) + độ mở cánh tên)."""
     ph, pw = patch_bgr.shape[:2]
     yy, xx = np.ogrid[:ph, :pw]
     cy, cx = (ph - 1) * 0.5, (pw - 1) * 0.5
-    inner = np.hypot(xx - cx, yy - cy) <= min(ph, pw) * 0.36
-    g_ch = patch_bgr[:, :, 1].astype(np.float32)
-    vals = g_ch[inner]
+    inner = np.hypot(xx - cx, yy - cy) <= min(ph, pw) * 0.37
+    # Nền đỏ có R rất cao nhưng G, B thấp -> dùng min(G, B) tách sạch lõi mũi tên trắng khỏi quầng sáng đỏ/cam
+    wb_ch = np.minimum(patch_bgr[:, :, 1], patch_bgr[:, :, 0]).astype(np.float32)
+    vals = wb_ch[inner]
     if vals.size < 9:
         return "right"
-    thr = max(105.0, float(np.percentile(vals, 60)))
-    mask = ((g_ch >= thr) & inner).astype(np.uint8) * 255
+    thr = max(92.0, float(np.percentile(vals, 58)))
+    mask = ((wb_ch >= thr) & inner).astype(np.uint8) * 255
     ys, xs = np.where(mask > 0)
     if len(xs) < 5:
         return "right"
     crop = mask[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
-    if crop.shape[0] < 3 or crop.shape[1] < 3:
+    ch_h, ch_w = crop.shape[:2]
+    if ch_h < 3 or ch_w < 3:
         return "right"
     c16 = cv2.resize(crop, (16, 16), interpolation=cv2.INTER_AREA)
     s_r = float(cv2.matchTemplate(c16, _CHUBBY_RIGHT_16, cv2.TM_CCOEFF_NORMED)[0, 0])
     s_l = float(cv2.matchTemplate(c16, _CHUBBY_LEFT_16, cv2.TM_CCOEFF_NORMED)[0, 0])
-    return "left" if s_l > s_r else "right"
+    if abs(s_l - s_r) >= 0.06:
+        return "left" if s_l > s_r else "right"
+    # Phân giải phụ khi ảnh 720p nhỏ: đầu mũi tên luôn có bề rộng dọc lớn hơn đuôi cán tên
+    mid_x = max(1, ch_w // 2)
+    left_ys = np.where(crop[:, :mid_x] > 0)[0]
+    right_ys = np.where(crop[:, ch_w - mid_x :] > 0)[0]
+    l_span = (int(left_ys.max()) - int(left_ys.min())) if left_ys.size else 0
+    r_span = (int(right_ys.max()) - int(right_ys.min())) if right_ys.size else 0
+    if l_span != r_span:
+        return "left" if l_span > r_span else "right"
+    return "left" if s_l >= s_r else "right"
 
 
 def format_note_sequence(notes: list[dict]) -> str:
@@ -294,17 +282,21 @@ def locate_speed_rhythm_bar(game_bgr: np.ndarray, roi_left: int = 0, roi_top: in
     if game_bgr is None or game_bgr.size == 0:
         return None
     gh, gw = game_bgr.shape[:2]
+    return _locate_speed_rhythm_bar_in_strip(game_bgr[int(gh * 0.70):], (roi_left, roi_top, gw, gh))
+
+
+def _locate_speed_rhythm_bar_in_strip(bgr: np.ndarray, game_rect: tuple[int, int, int, int]) -> Optional[dict]:
+    roi_left, roi_top, gw, gh = game_rect
     y0 = int(gh * 0.70)
-    y1 = int(gh * 0.96)
-    if y1 - y0 < 20 or gw < 200:
+    search_height = int(gh * 0.96) - y0
+    if search_height < 20 or gw < 200:
         return None
-    roi = game_bgr[y0:y1, :]
 
     mid_x1 = max(0, int(gw * 0.5 - 0.45 * gh))
     mid_x2 = min(gw, int(gw * 0.5 + 0.20 * gh))
     if mid_x2 - mid_x1 < 30:
         return None
-    sub = roi[:, mid_x1:mid_x2]
+    sub = bgr[:search_height, mid_x1:mid_x2]
     b_med = np.median(sub[:, :, 0], axis=1)
     g_med = np.median(sub[:, :, 1], axis=1)
     r_med = np.median(sub[:, :, 2], axis=1)
@@ -348,7 +340,7 @@ def locate_speed_rhythm_bar(game_bgr: np.ndarray, roi_left: int = 0, roi_top: in
     if hz_x2 - hz_x1 < 20 or local_bot - local_top <= 2 * pad_y + 4:
         return None
 
-    hz_band = game_bgr[local_top + pad_y : local_bot - pad_y + 1, hz_x1:hz_x2]
+    hz_band = bgr[best_s + pad_y : best_e - pad_y + 1, hz_x1:hz_x2]
     hb = np.median(hz_band[:, :, 0], axis=0)
     hg = np.median(hz_band[:, :, 1], axis=0)
     hr = np.median(hz_band[:, :, 2], axis=0)
@@ -367,7 +359,7 @@ def locate_speed_rhythm_bar(game_bgr: np.ndarray, roi_left: int = 0, roi_top: in
     pill_y1 = min(gh, local_bot + max(1, int(round(2 * sc))))
     pill_y2 = min(gh, local_bot + max(6, int(round(36 * sc))))
     if pill_y2 - pill_y1 >= 4:
-        pill_band = game_bgr[pill_y1:pill_y2, hz_x1:hz_x2]
+        pill_band = bgr[pill_y1 - y0 : pill_y2 - y0, hz_x1:hz_x2]
         pb = np.median(pill_band[:, :, 0], axis=0)
         pg = np.median(pill_band[:, :, 1], axis=0)
         pr = np.median(pill_band[:, :, 2], axis=0)
@@ -415,7 +407,7 @@ def locate_speed_rhythm_bar(game_bgr: np.ndarray, roi_left: int = 0, roi_top: in
         "hz_local_right": float(hz_right - box_left),
         "space_local_x": float(space_target_local_x - box_left),
         "space_target_x": float(roi_left + space_target_local_x),
-        "game_rect": (roi_left, roi_top, gw, gh),
+        "game_rect": game_rect,
     }
 
 
@@ -456,12 +448,14 @@ def detect_laser_local_x(img_bgr: np.ndarray, widget: dict, img_local_top: int =
         combined = s if combined is None else np.minimum(combined, s)
 
     max_s = float(combined.max())
-    if max_s < 195.0 or max_s < float(np.median(combined)) + 70.0:
+    med_s = float(np.median(combined))
+    if max_s < 168.0 or max_s < med_s + 58.0:
         return None
     pk = int(np.argmax(combined))
     i1 = max(0, pk - 3)
     i2 = min(len(combined), pk + 4)
-    w = np.maximum(0.0, combined[i1:i2] - 165.0)
+    base_w = max(130.0, min(165.0, max_s - 52.0))
+    w = np.maximum(0.0, combined[i1:i2] - base_w)
     w_sum = float(w.sum())
     if w_sum <= 0.0:
         return float(ml + pk)
@@ -491,13 +485,13 @@ def detect_active_notes(bar_bgr: np.ndarray, widget: dict, laser_local_x: Option
         y2 = min(bh, ly + r_y + 1)
         strip = bar_bgr[y1:y2, x_start:x_end]
         v_map = strip.max(axis=2)
-        bright_frac = (v_map >= 180).astype(np.float32).mean(axis=0, keepdims=True)
+        bright_frac = (v_map >= 166).astype(np.float32).mean(axis=0, keepdims=True)
         density = cv2.filter2D(bright_frac, cv2.CV_32F, kernel_1d, borderType=cv2.BORDER_CONSTANT)[0]
         lane_densities.append(density)
         lane_bright_fracs.append(bright_frac[0])
         lane_bounds.append((y1, y2))
 
-    vertical_line_mask = (lane_densities[0] >= 0.32) & (lane_densities[1] >= 0.32) & (lane_densities[2] >= 0.32)
+    vertical_line_mask = (lane_densities[0] >= 0.30) & (lane_densities[1] >= 0.30) & (lane_densities[2] >= 0.30)
 
     notes = []
     for lane_idx in range(3):
@@ -506,7 +500,7 @@ def detect_active_notes(bar_bgr: np.ndarray, widget: dict, laser_local_x: Option
         bright_col = lane_bright_fracs[lane_idx]
         y1, y2 = lane_bounds[lane_idx]
 
-        cand_xs = np.where(density >= 0.33)[0]
+        cand_xs = np.where(density >= 0.31)[0]
         peaks: list[int] = []
         for cx in cand_xs:
             lo = max(0, cx - r_x)
@@ -550,14 +544,19 @@ def detect_active_notes(bar_bgr: np.ndarray, widget: dict, laser_local_x: Option
             r_m = float(np.median(patch[:, :, 2][ring]))
 
             # Nốt ĐỎ có vòng nét đứt -> đảo chiều
-            is_rev = (r_m >= 165.0) and ((r_m - g_m) >= 85.0) and ((r_m - b_m) >= 55.0)
+            is_rev = (r_m >= 152.0) and ((r_m - g_m) >= 75.0) and ((r_m - b_m) >= 48.0)
 
             if lane_idx == 0:
                 raw_key = "up"
             elif lane_idx == 2:
                 raw_key = "down"
             else:
-                raw_key = _classify_mid_red_arrow(patch) if is_rev else ("left" if (g_m - r_m) >= 12.0 else "right")
+                if is_rev:
+                    raw_key = _classify_mid_red_arrow(patch)
+                else:
+                    # Làn giữa thường: Xanh lá/Lục lam = Trái (G vượt R hoặc G>=B cao), Cam/Vàng/Hồng = Phải
+                    is_green_left = ((g_m - r_m) >= 8.0) or ((g_m >= 145.0) and (g_m >= r_m - 4.0) and ((g_m - b_m) >= 22.0))
+                    raw_key = "left" if is_green_left else "right"
 
             final_key = OPPOSITE_DIR[raw_key] if is_rev else raw_key
             notes.append({"local_x": local_nx, "lane": lane_idx, "key": final_key, "raw_key": raw_key, "is_rev": is_rev})
@@ -581,7 +580,7 @@ def classify_judgment(roi_bgr: Optional[np.ndarray]) -> Optional[int]:
     if roi_bgr is None or roi_bgr.size == 0:
         return None
     hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-    m = (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 150)
+    m = (hsv[:, :, 1] >= 92) & (hsv[:, :, 2] >= 135)
     h = hsv[:, :, 0][m]
     if h.size == 0:
         return None
@@ -592,7 +591,7 @@ def classify_judgment(roi_bgr: Optional[np.ndarray]) -> Optional[int]:
         int((((h > 10) & (h <= 35)) | ((h > 128) & (h < 170))).sum()),
     ]
     best = int(np.argmax(counts))
-    if counts[best] < 0.06 * roi_bgr.shape[0] * roi_bgr.shape[1]:
+    if counts[best] < 0.045 * roi_bgr.shape[0] * roi_bgr.shape[1]:
         return None
     return best
 
@@ -642,11 +641,14 @@ def precise_wait_until(target_perf: float, stop_event: Optional[threading.Event]
         if rem <= 0.0:
             return True
         if rem > 0.0022:
-            time.sleep(rem - 0.0016)
+            if stop_event is None:
+                time.sleep(rem - 0.0016)
+            elif stop_event.wait(rem - 0.0016):
+                return False
         else:
             while time.perf_counter() < target_perf:
                 pass
-            return True
+            return stop_event is None or not stop_event.is_set()
 
 
 class LaserFit:
@@ -797,6 +799,11 @@ class SpeedRhythmEngine:
         self.turn_press_log: list[str] = []
 
     # ---------- trạng thái lượt ----------
+    def _clear_widget_locked(self) -> None:
+        self.widget = None
+        self.targets.clear()
+        self.fit.reset()
+
     def _finish_turn_locked(self) -> None:
         total = sum(self.judge_counts)
         if total >= 6:
@@ -887,6 +894,8 @@ class SpeedRhythmEngine:
         held: dict[str, float] = {}
 
         def release_due(force: bool = False):
+            if not held:
+                return
             now_r = time.perf_counter()
             for k in list(held.keys()):
                 if force or now_r >= held[k]:
@@ -896,9 +905,10 @@ class SpeedRhythmEngine:
         try:
             while not self.stop_event.is_set():
                 release_due()
-                if self.is_paused():
+                hwnd = self.hwnd
+                if not hwnd or user32.GetForegroundWindow() != hwnd or self.is_paused():
                     release_due(force=True)
-                    time.sleep(0.01)
+                    self.stop_event.wait(0.02)
                     continue
 
                 with self.lock:
@@ -925,13 +935,13 @@ class SpeedRhythmEngine:
                         v_now = self.fit.v
 
                 if target is None:
-                    time.sleep(0.001)
+                    self.stop_event.wait(0.001)
                     continue
 
                 now = time.perf_counter()
                 dt = t_hit - now
                 if dt > 0.006:
-                    time.sleep(min(0.003, dt - 0.005))
+                    self.stop_event.wait(min(0.003, dt - 0.005))
                     continue
                 if dt < -LATE_WINDOW_SEC:
                     with self.lock:
@@ -942,7 +952,7 @@ class SpeedRhythmEngine:
                     break
 
                 with self.lock:
-                    if self.turn_id != turn_id or target["hit"]:
+                    if self.widget is not widget or self.turn_id != turn_id or target["hit"]:
                         continue
                     target["hit"] = True
                     key = target["key"]
@@ -951,13 +961,15 @@ class SpeedRhythmEngine:
                         if target in notes[-2:]:
                             key = OPPOSITE_DIR[key]
 
-                if self.hwnd and user32.GetForegroundWindow() != self.hwnd:
-                    ensure_fivem_focused(self.hwnd)
                 if key in held:
                     _send_key_scancode(key, is_up=True)
                     del held[key]
-                    time.sleep(0.004)
-                _send_key_scancode(key, is_up=False)
+                    self.stop_event.wait(0.004)
+                with self.lock:
+                    if (self.stop_event.is_set() or self.widget is not widget or self.turn_id != turn_id
+                            or self.hwnd != hwnd or user32.GetForegroundWindow() != hwnd or self.is_paused()):
+                        continue
+                    _send_key_scancode(key, is_up=False)
                 fired_at = time.perf_counter()
                 held[key] = fired_at + (SPACE_HOLD_SEC if key == "space" else NOTE_HOLD_SEC)
                 late_ms = (fired_at - t_hit) * 1000.0
@@ -974,52 +986,58 @@ class SpeedRhythmEngine:
                     )
                 else:
                     self.notes_hit += 1
+        except Exception as exc:
+            self.log(f"[LỖI] Speed Rhythm khi gửi phím: {exc}")
+            self.stop_event.set()
         finally:
             release_due(force=True)
-            release_all_dance_keys()
 
     # ---------- luồng quét hình ----------
     def run(self) -> None:
         old_switch = sys.getswitchinterval()
+        fire_thread = None
+        timer_boosted = False
         try:
             sys.setswitchinterval(0.0005)
-        except Exception:
-            pass
-        try:
-            ctypes.windll.winmm.timeBeginPeriod(1)
-        except Exception:
-            pass
+            try:
+                timer_boosted = ctypes.windll.winmm.timeBeginPeriod(1) == 0
+            except Exception:
+                pass
 
-        self.hwnd, title = find_fivem_window()
-        if self.hwnd:
-            self.log(f"[Speed Rhythm] Đã kết nối FiveM: {title} | Engine V3 (luồng bấm riêng + Auto-Tune)")
-        else:
-            self.log("[Speed Rhythm] Chưa thấy cửa sổ FiveM -> quét toàn màn hình.")
-        self.status("Đang dò khung Speed Rhythm...", "#2ecc71", f"Bù trễ: {self.cfg.note_latency_ms:.1f}ms")
+            self.hwnd, title = find_fivem_window()
+            if self.hwnd:
+                self.log(f"[Speed Rhythm] Đã kết nối FiveM: {title} | Engine V3 (luồng bấm riêng + Auto-Tune)")
+            else:
+                self.log("[Speed Rhythm] Đang chờ cửa sổ FiveM.")
+            self.status("Đang dò khung Speed Rhythm...", "#2ecc71", f"Bù trễ: {self.cfg.note_latency_ms:.1f}ms")
 
-        fire_thread = threading.Thread(target=self._fire_loop, daemon=True)
-        fire_thread.start()
+            fire_thread = threading.Thread(target=self._fire_loop, daemon=True)
+            fire_thread.start()
 
-        last_idle = 0.0
-        last_full = 0.0
-        last_judge = 0.0
-        missing_since: Optional[float] = None
-        mss_factory = getattr(mss, "MSS", None) or mss.mss
+            last_idle = 0.0
+            last_full = 0.0
+            last_judge = 0.0
+            missing_since: Optional[float] = None
+            viewport = None
+            next_viewport_check = 0.0
+            mss_factory = getattr(mss, "MSS", None) or mss.mss
 
-        try:
             with mss_factory() as sct:
                 while not self.stop_event.is_set():
-                    if self.is_paused():
-                        with self.lock:
-                            self.widget = None
-                            self.targets = []
-                            self.fit.reset()
-                        time.sleep(0.02)
-                        continue
-
-                    if not self.hwnd or not user32.IsWindow(self.hwnd):
-                        self.hwnd, _ = find_fivem_window()
-                    gx, gy, gw, gh = get_game_rect(self.hwnd)
+                    now = time.perf_counter()
+                    if now >= next_viewport_check:
+                        hwnd = self.hwnd
+                        if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                            hwnd, _ = find_fivem_window()
+                        rect = get_game_rect(hwnd)
+                        current = (hwnd, *rect)
+                        if viewport != current:
+                            with self.lock:
+                                self._clear_widget_locked()
+                                self.hwnd = hwnd
+                            viewport = current
+                        next_viewport_check = now + (0.045 if hwnd else 0.45)
+                    _, gx, gy, gw, gh = viewport
 
                     if self.debug_request.is_set():
                         self.debug_request.clear()
@@ -1030,16 +1048,23 @@ class SpeedRhythmEngine:
                             out_p = save_debug_snapshot(dbg_c, w_dbg, self.debug_dir)
                             self.log(f"[DEBUG] Đã lưu {out_p} (+ speed_rhythm_annotated.png)")
 
-                    now = time.perf_counter()
+                    if self.is_paused() or not self.hwnd or user32.GetForegroundWindow() != self.hwnd:
+                        if self.widget is not None:
+                            with self.lock:
+                                self._clear_widget_locked()
+                        self.status("Đang chờ FiveM ở cửa sổ hiện tại…", "#fbbf24", "")
+                        self.stop_event.wait(0.05)
+                        continue
 
                     # ===== PHA 1: TÌM KHUNG =====
                     if self.widget is None:
                         if now - last_idle < 0.07:
-                            time.sleep(0.01)
+                            self.stop_event.wait(0.07 - (now - last_idle))
                             continue
                         last_idle = now
-                        full = grab_bgr(sct, {"left": gx, "top": gy, "width": gw, "height": gh})
-                        w = locate_speed_rhythm_bar(full, gx, gy) if full is not None else None
+                        strip_top = int(gh * 0.70)
+                        search_strip = grab_bgr(sct, {"left": gx, "top": gy + strip_top, "width": gw, "height": gh - strip_top})
+                        w = _locate_speed_rhythm_bar_in_strip(search_strip, (gx, gy, gw, gh)) if search_strip is not None else None
                         if w is not None:
                             with self.lock:
                                 self.widget = w
@@ -1081,7 +1106,7 @@ class SpeedRhythmEngine:
                     img = grab_bgr(sct, reg)
                     t1 = time.perf_counter()
                     if img is None:
-                        time.sleep(0.002)
+                        self.stop_event.wait(0.002)
                         continue
                     ts = 0.5 * (t0 + t1)
 
@@ -1091,12 +1116,10 @@ class SpeedRhythmEngine:
                         elif t1 - missing_since > 0.85:
                             with self.lock:
                                 self._finish_turn_locked()
-                                self.widget = None
-                                self.targets = []
-                                self.fit.reset()
+                                self._clear_widget_locked()
                             self.log("[*] Hết bài nhảy -> chờ khung Speed Rhythm tiếp theo...")
                             self.status("Đang dò khung Speed Rhythm...", "#2ecc71", f"Bù trễ: {self.cfg.note_latency_ms:.1f}ms")
-                        time.sleep(0.01)
+                        self.stop_event.wait(0.01)
                         continue
                     missing_since = None
 
@@ -1132,16 +1155,14 @@ class SpeedRhythmEngine:
                                 self.judge_counts[j] += 1
         finally:
             self.stop_event.set()
-            fire_thread.join(timeout=1.0)
-            release_all_dance_keys()
             try:
+                if fire_thread is not None and fire_thread.ident is not None:
+                    fire_thread.join()
+                    release_all_dance_keys()
+            finally:
                 sys.setswitchinterval(old_switch)
-            except Exception:
-                pass
-            try:
-                ctypes.windll.winmm.timeEndPeriod(1)
-            except Exception:
-                pass
+                if timer_boosted:
+                    ctypes.windll.winmm.timeEndPeriod(1)
 
 
 # ---------------- CHẠY ĐỘC LẬP ----------------

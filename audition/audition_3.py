@@ -341,9 +341,20 @@ def classify_single_arrow(binary_crop: np.ndarray):
         k: float(cv2.matchTemplate(resized, tmpl, cv2.TM_CCOEFF_NORMED)[0, 0])
         for k, tmpl in ARROW_TEMPLATES.items()
     }
+    side = max(h, w)
+    if side > 0 and abs(h - w) >= 2:
+        pad_canvas = np.zeros((side, side), dtype=np.uint8)
+        yo, xo = (side - h) // 2, (side - w) // 2
+        pad_canvas[yo : yo + h, xo : xo + w] = binary_crop
+        padded_20 = cv2.resize(pad_canvas, (20, 20), interpolation=cv2.INTER_AREA)
+        for k, tmpl in ARROW_TEMPLATES.items():
+            sc_p = float(cv2.matchTemplate(padded_20, tmpl, cv2.TM_CCOEFF_NORMED)[0, 0])
+            if sc_p > scores[k]:
+                scores[k] = sc_p
+
     best_dir = max(scores, key=scores.get)
     best_score = scores[best_dir]
-    if best_score < 0.56:
+    if best_score < 0.54:
         return None, best_score
 
     top_mass = int((binary_crop[: h // 2, :] > 0).sum())
@@ -384,8 +395,11 @@ def detect_arrows_with_red_reverse(arrow_bgr: np.ndarray, scale: float = 1.0):
     cmax = np.maximum(np.maximum(r, g), b)
     cmin = np.minimum(np.minimum(r, g), b)
 
-    # Mũi tên màu trắng bên trong cả ô đen lẫn ô đỏ (cho phép rìa chữ hơi ánh hồng nhẹ khi nằm trên nền đỏ)
-    bright_white = ((gray > 170) & ((cmax - cmin) < 72)).astype(np.uint8) * 255
+    # Tương phản cục bộ thích ứng cho mũi tên trắng (bắt nhạy trên Reshade tối & triệt tiêu nền mây/tuyết sáng)
+    k_bg = max(15, int(round(27 * scale)) | 1)
+    local_bg = cv2.GaussianBlur(gray, (k_bg, k_bg), 0).astype(np.int16)
+    dyn_thr = np.maximum(148, local_bg + 38)
+    bright_white = ((gray.astype(np.int16) >= dyn_thr) & ((cmax - cmin) < 78)).astype(np.uint8) * 255
 
     min_dim = max(5, int(round(10 * scale)))
     max_dim = max(20, int(round(36 * scale)))
@@ -435,7 +449,7 @@ def detect_arrows_with_red_reverse(arrow_bgr: np.ndarray, scale: float = 1.0):
         rg_med = float(np.median(bg_r - bg_g))
         rb_med = float(np.median(bg_r - bg_b))
 
-        is_red = (r_med >= 95.0) and (rg_med >= 45.0) and (rb_med >= 38.0)
+        is_red = (r_med >= 85.0) and (rg_med >= 40.0) and (rb_med >= 35.0) and (rb_med >= rg_med * 0.55)
         final_dir = OPPOSITE_DIR[raw_dir] if is_red else raw_dir
 
         detected.append((x + w * 0.5, y + h * 0.5, raw_dir, final_dir, is_red))
