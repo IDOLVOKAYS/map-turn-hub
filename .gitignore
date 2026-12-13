@@ -12,6 +12,7 @@ last_scan_check.png
 debug_output/
 hub_crash.log
 push_github.bat
+/map turn/
 
 # Virtual environments / IDE
 .venv/

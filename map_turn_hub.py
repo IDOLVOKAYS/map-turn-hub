@@ -16,6 +16,7 @@ import queue
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -57,6 +58,18 @@ from hub_core.cyber_widgets import (
     make_turn_icon,
     make_ui_pixmap,
 )
+from hub_core.audition_needs import (
+    DEFAULT_MEAL_HUD_REGION,
+    LOW_NEED,
+    MEAL_HUD_INTERVAL_SECONDS,
+    MEAL_TARGET,
+    MEAL_WAIT_SECONDS,
+    MealHudRegion,
+    MealReading,
+    meal_hud_region_from_screen,
+    parse_meal_hud_region,
+    read_food_water,
+)
 from hub_core.audition_room import TPL_ROOM_INFO, TPL_SONG_INROOM
 from hub_core.turn_audition import AuditionTurnWorker
 from hub_core.turn_cau_ca import CauCaTurnWorker
@@ -90,6 +103,7 @@ from hub_core.win32_utils import (
     VK_OEM_4,
     VK_OEM_6,
     create_mss,
+    grab_bgr,
     is_admin,
     resolve_fivem_viewport,
     user32,
@@ -582,7 +596,8 @@ class MapTurnHubWindow(QMainWindow):
         self._rendered_status_style = ""
         self._rendered_detail_text = ""
 
-        self.ui_queue: queue.Queue = queue.Queue()
+        self.ui_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._worker_logs: deque[str] = deque(maxlen=200)
         self.app_closing = threading.Event()
         self.is_snipping = False
         self._active_snipper: ScreenSnipper | None = None
@@ -621,52 +636,56 @@ class MapTurnHubWindow(QMainWindow):
 
         self.selected_turn_id = "audition"
         self.active_running_turn_id: str | None = None
+        self._start_after_stop = False
+        self._hub_hwnd = int(self.winId())
 
         # Instantiate all 8 workers
         self.workers = {
             "audition": AuditionTurnWorker(
-                on_log=lambda m: self._post_log("audition", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("audition", t, c, d),
-                get_hub_hwnd=lambda: int(self.winId()),
+                get_hub_hwnd=lambda: self._hub_hwnd,
+                can_use_meal_slot=lambda slot: (0x30 + slot) not in (self.toggle_vk, self.stop_vk),
+                on_meal_values=lambda values: self.ui_queue.put(("aud_meal_values", values)),
             ),
             "speed_rhythm": SpeedRhythmTurnWorker(
-                on_log=lambda m: self._post_log("speed_rhythm", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("speed_rhythm", t, c, d),
-                get_hub_hwnd=lambda: int(self.winId()),
+                get_hub_hwnd=lambda: self._hub_hwnd,
             ),
             "vat_sua_bo": VatSuaBoTurnWorker(
-                on_log=lambda m: self._post_log("vat_sua_bo", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("vat_sua_bo", t, c, d),
                 cfg=self.vsb_cfg,
-                get_hub_hwnd=lambda: int(self.winId()),
+                get_hub_hwnd=lambda: self._hub_hwnd,
                 on_scan_preview=lambda img, info: self.ui_queue.put(("vsb_scan_preview", img, info)),
             ),
             "cau_ca": CauCaTurnWorker(
-                on_log=lambda m: self._post_log("cau_ca", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("cau_ca", t, c, d),
             ),
             "dam_boc": DamBocTurnWorker(
-                on_log=lambda m: self._post_log("dam_boc", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("dam_boc", t, c, d),
             ),
             "mo_rac": MoRacTurnWorker(
-                on_log=lambda m: self._post_log("mo_rac", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("mo_rac", t, c, d),
                 on_progress=lambda f, r: self._post_progress("mo_rac", f, r),
             ),
             "chat_cay": ChatCayTurnWorker(
-                on_log=lambda m: self._post_log("chat_cay", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("chat_cay", t, c, d),
                 cfg=self.ccay_cfg,
                 on_hide_ui=lambda: self.ui_queue.put(("ui_hide",)),
                 on_show_ui=lambda: self.ui_queue.put(("ui_show",)),
-                get_hub_hwnd=lambda: int(self.winId()),
+                get_hub_hwnd=lambda: self._hub_hwnd,
                 on_scan_preview=lambda img, info: self.ui_queue.put(("ccay_scan_preview", img, info)),
             ),
             "ra_xe": RaXeTurnWorker(
-                on_log=lambda m: self._post_log("ra_xe", m),
+                on_log=self._post_log,
                 on_status=lambda t, c, d: self._post_status("ra_xe", t, c, d),
-                get_hub_hwnd=lambda: int(self.winId()),
+                get_hub_hwnd=lambda: self._hub_hwnd,
             ),
         }
 
@@ -729,6 +748,12 @@ class MapTurnHubWindow(QMainWindow):
         if wh is not None and wh is not self._screen_signal_connected_handle:
             self._screen_signal_connected_handle = wh
             wh.screenChanged.connect(self._on_screen_changed)
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.WinIdChange:
+            self._hub_hwnd = int(self.internalWinId() or 0)
+        return handled
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1517,6 +1542,35 @@ class MapTurnHubWindow(QMainWindow):
         self.aud_room_mode_combo.currentIndexChanged.connect(self._on_aud_room_mode_change)
         ar_row.addWidget(self.aud_room_mode_combo, 1)
         cb_lay.addLayout(ar_row)
+
+        self.aud_auto_meal_cb = CyberCheckBox(f"Tự ăn/uống từ dưới {LOW_NEED} lên {MEAL_TARGET} (phím 1/2)")
+        self.aud_auto_meal_cb.setChecked(True)
+        self.aud_auto_meal_cb.setToolTip(
+            f"Khi đứng ngoài máy Queen Dance, Hub bấm 1 để ăn hoặc 2 để uống nếu chỉ số tương ứng xuống dưới {LOW_NEED}. "
+            f"Hub chờ thanh sử dụng biến mất và đọc lại HUD khi dùng xong hoặc sau mỗi {MEAL_HUD_INTERVAL_SECONDS:.0f}s. "
+            f"Nếu thanh sử dụng không hiện, một đợt chờ khoảng {MEAL_WAIT_SECONDS:.0f}s. "
+            f"Hub mở phòng khi các chỉ số đang bù đạt {MEAL_TARGET}."
+        )
+        self.aud_auto_meal_cb.toggled.connect(self._on_aud_auto_meal_toggle)
+        self._scalable_checkboxes.append(self.aud_auto_meal_cb)
+        cb_lay.addWidget(self.aud_auto_meal_cb)
+
+        hud_row = QHBoxLayout()
+        self.aud_meal_region_btn = QPushButton("Chọn vùng HUD")
+        self.aud_meal_scan_btn = QPushButton("Quét HUD")
+        self.aud_meal_region_btn.clicked.connect(self._aud_select_meal_hud)
+        self.aud_meal_scan_btn.clicked.connect(self._aud_start_meal_scan)
+        for button in (self.aud_meal_region_btn, self.aud_meal_scan_btn):
+            button.setObjectName("CyberSubBtn")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._scalable_action_btns.append((button, 25))
+            hud_row.addWidget(button)
+        self.aud_meal_values_lbl = QLabel("HUD chưa quét")
+        self.aud_meal_values_lbl.setObjectName("ValuePill")
+        hud_row.addWidget(self.aud_meal_values_lbl)
+        hud_row.addStretch()
+        cb_lay.addLayout(hud_row)
+        self._aud_meal_scan_active = False
 
         self.aud_limit12_cb = CyberCheckBox("Giới hạn 50% thắng ở cấp >= 12 phím (phím tắt F4)  ")
         self.aud_limit12_cb.toggled.connect(self._on_aud_limit12_toggle)
@@ -2386,6 +2440,15 @@ class MapTurnHubWindow(QMainWindow):
         # Audition
         aud = tp.get("audition", {})
         if isinstance(aud, dict):
+            auto_meal = bool(aud.get("auto_eat_drink", True))
+            self.aud_auto_meal_cb.blockSignals(True)
+            self.aud_auto_meal_cb.setChecked(auto_meal)
+            self.aud_auto_meal_cb.blockSignals(False)
+            self.workers["audition"].auto_eat_drink = auto_meal
+            region = parse_meal_hud_region(aud.get("meal_hud_region"))
+            self.workers["audition"].meal_hud_region = region
+            if region is not None:
+                self.aud_meal_region_btn.setText("Đổi vùng HUD")
             if "space_lead_px" in aud:
                 lead = max(-6.0, min(20.0, float(aud["space_lead_px"])))
                 self.aud_lead_slider.blockSignals(True)
@@ -2519,6 +2582,8 @@ class MapTurnHubWindow(QMainWindow):
                 "auto_room": w_aud.auto_room,
                 "auto_room_mode": w_aud.auto_room_mode,
                 "auto_room_players": w_aud.auto_room_players,
+                "auto_eat_drink": w_aud.auto_eat_drink,
+                "meal_hud_region": w_aud.meal_hud_region,
             },
             "speed_rhythm": {
                 "note_latency_ms": round(w_sr.note_latency_ms, 1),
@@ -2581,10 +2646,11 @@ class MapTurnHubWindow(QMainWindow):
         if not initial and turn_id == self.selected_turn_id:
             return
 
+        self._start_after_stop = False
         if self.active_running_turn_id is not None and self.active_running_turn_id != turn_id:
             old_meta = self._get_meta(self.active_running_turn_id)
             self._stop_active_turn(silent=True)
-            self._append_log(f"[HUB] Đã tự động dừng {old_meta['plain_title']} khi chuyển turn.")
+            self._append_log(f"[HUB] Đang dừng {old_meta['plain_title']} khi chuyển turn.")
 
         self.selected_turn_id = turn_id
         meta = self._get_meta(turn_id)
@@ -2600,8 +2666,9 @@ class MapTurnHubWindow(QMainWindow):
             self._append_log(f"[HUB] Đã chọn: {meta['plain_title']} -> Nhấn {self._hk_name} để BẬT/TẮT.")
 
     def toggle_current_turn(self):
-        if self.is_snipping or self.is_editing_hotkey:
+        if self.app_closing.is_set() or self.is_snipping or self.is_editing_hotkey:
             return
+        self._finish_stopped_turn()
         if self.active_running_turn_id == self.selected_turn_id:
             self._stop_active_turn()
         else:
@@ -2609,39 +2676,49 @@ class MapTurnHubWindow(QMainWindow):
 
     def _start_selected_turn(self):
         if self.active_running_turn_id is not None:
-            self._stop_active_turn(silent=True)
+            self._start_after_stop = True
+            return
 
         tid = self.selected_turn_id
-        meta = self._get_meta(tid)
-        worker = self.workers[tid]
+        self._track_turn_start(tid, self.workers[tid].start())
 
-        ok, err = worker.start()
+    def _track_turn_start(self, tid: str, result: tuple[bool, str]):
+        ok, err = result
         if not ok:
-            self.status_label.setText(f"Lỗi: {err}")
-            self.status_label.setStyleSheet(
-                f"color: #fb7185; font-size: {_px(13, self.ui_scale, 10)}px; font-weight: 700;"
-            )
+            self._set_status_if_changed(f"Lỗi: {err}", "#fb7185", "")
             self._append_log(f"[LỖI] {err}")
             return
 
         self.active_running_turn_id = tid
         self._ui_timer.setInterval(50)
+        meta = self._get_meta(tid)
         self._append_log(f"[+] ĐÃ BẬT {meta['plain_title']} ({self._hk_name} để dừng)")
         self._refresh_run_state_ui()
 
     def _stop_active_turn(self, silent: bool = False):
-        if self.active_running_turn_id is None:
-            return
+        self._start_after_stop = False
         tid = self.active_running_turn_id
-        meta = self._get_meta(tid)
+        if tid is None or self.workers[tid].stop_event.is_set():
+            return
         self.workers[tid].stop()
+        if not silent:
+            meta = self._get_meta(tid)
+            self._append_log(f"[-] Đang dừng {meta['plain_title']}…")
+        self._refresh_run_state_ui()
+
+    def _finish_stopped_turn(self):
+        tid = self.active_running_turn_id
+        if tid is None or self.workers[tid].is_running:
+            return
         if tid == "speed_rhythm":
             self._save_turn_params()
         self.active_running_turn_id = None
         self._ui_timer.setInterval(100)
-        if not silent:
-            self._append_log(f"[-] ĐÃ DỪNG {meta['plain_title']} (Nhấn {self._hk_name} để chạy lại)")
+        start_next = self._start_after_stop
+        self._start_after_stop = False
         self._refresh_run_state_ui()
+        if start_next and not (self.app_closing.is_set() or self.is_snipping or self.is_editing_hotkey):
+            self._start_selected_turn()
 
     def _refresh_run_state_ui(self):
         s = self.ui_scale
@@ -2655,7 +2732,11 @@ class MapTurnHubWindow(QMainWindow):
             btn.set_state(selected=(nav_id == tid), running=(nav_id == self.active_running_turn_id))
 
         self.hero_btn.set_running(is_running)
-        if is_running:
+        if is_running and self.workers[tid].stop_event.is_set():
+            self.hero_btn.setText(f"ĐANG DỪNG {meta['plain_title']}…")
+            self._set_status_if_changed("Đang dừng…", "#fbbf24", "Đang giải phóng phím và chuột")
+            self._sync_mini_hud("Đang dừng…", "#fbbf24")
+        elif is_running:
             self.hero_btn.setText(f"DỪNG {meta['plain_title']}  ({hk})")
             self.status_icon.setPixmap(make_ui_pixmap("target", "#4ade80", ico_sz))
             self._set_status_if_changed(f"Đang chạy {meta['plain_title']}...", "#4ade80", "Đang hoạt động")
@@ -2767,8 +2848,8 @@ class MapTurnHubWindow(QMainWindow):
             time.sleep(0.025)
 
     # ================= UI QUEUE DRAIN (COALESCED FOR ZERO LAG) =================
-    def _post_log(self, turn_id: str, msg: str):
-        self.ui_queue.put(("log", turn_id, msg))
+    def _post_log(self, msg: str):
+        self._worker_logs.append(msg)
 
     def _post_status(self, turn_id: str, text: str, color: str, detail: str):
         with self._pending_lock:
@@ -2817,6 +2898,11 @@ class MapTurnHubWindow(QMainWindow):
                 self.aud_lead_slider.setValue(int(round(new_lead * 10)))
             elif kind == "aud_f9":
                 self._aud_debug_capture()
+            elif kind == "aud_meal_values":
+                if not self._aud_meal_scan_active:
+                    self._aud_show_meal_values(item[1])
+            elif kind == "aud_meal_scan":
+                self._aud_finish_meal_scan(*item[1:])
             elif kind == "sr_f4":
                 self.sr_limit_cb.setChecked(not self.sr_limit_cb.isChecked())
             elif kind == "sr_lead_delta":
@@ -2854,9 +2940,12 @@ class MapTurnHubWindow(QMainWindow):
             elif kind == "ui_show":
                 self.show()
                 self.raise_()
-            elif kind == "log":
-                _, _tid, msg = item
-                self._append_log(msg)
+        for _ in range(30):
+            try:
+                msg = self._worker_logs.popleft()
+            except IndexError:
+                break
+            self._append_log(msg)
 
         # Apply only the latest coalesced status & progress (zero redundant repaints)
         pending_st = None
@@ -2869,7 +2958,11 @@ class MapTurnHubWindow(QMainWindow):
 
         if pending_st is not None:
             tid, text, color, detail = pending_st
-            if tid == self.selected_turn_id and self.active_running_turn_id == tid:
+            if (
+                tid == self.selected_turn_id
+                and self.active_running_turn_id == tid
+                and not self.workers[tid].stop_event.is_set()
+            ):
                 self._set_status_if_changed(text, color, detail)
                 self._sync_mini_hud(text, color)
 
@@ -2903,13 +2996,7 @@ class MapTurnHubWindow(QMainWindow):
                     self.sr_space_lead_slider.blockSignals(False)
                     self.sr_space_lead_val.setText(f"{w_sr_live.space_latency_ms:+.1f} ms")
 
-            w = self.workers[self.active_running_turn_id]
-            if not w.is_running:
-                if self.active_running_turn_id == "speed_rhythm":
-                    self._save_turn_params()
-                self.active_running_turn_id = None
-                self._ui_timer.setInterval(100)
-                self._refresh_run_state_ui()
+        self._finish_stopped_turn()
 
     def _format_log_html(self, msg: str) -> str:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -2949,6 +3036,7 @@ class MapTurnHubWindow(QMainWindow):
         sb.setValue(sb.maximum())
 
     def _clear_log(self):
+        self._worker_logs.clear()
         self.log_box.clear()
 
     # ================= SETTINGS CALLBACKS =================
@@ -2985,6 +3073,93 @@ class MapTurnHubWindow(QMainWindow):
         else:
             self._append_log(f"[Phòng Nhảy] Đã BẬT: Tự tạo phòng Anesthesia (đợi {w.auto_room_players} người).")
 
+    def _on_aud_auto_meal_toggle(self, enabled: bool):
+        self.workers["audition"].auto_eat_drink = enabled
+        self._save_turn_params()
+
+    def _aud_show_meal_values(self, values: MealReading | None):
+        if values is None:
+            self.aud_meal_values_lbl.setText("Chưa đọc được HUD")
+        else:
+            food, water = (str(value) if value is not None else "?" for value in values)
+            self.aud_meal_values_lbl.setText(f"Đồ ăn {food} · Nước {water}")
+
+    def _aud_select_meal_hud(self):
+        def _done(selection, _mon_idx):
+            with create_mss() as sct:
+                vp = resolve_fivem_viewport(sct)
+                if not vp["hwnd"]:
+                    raise RuntimeError("Hãy hiện HUD trong FiveM rồi chọn vùng lại.")
+                region = meal_hud_region_from_screen(selection, vp)
+                if region is None:
+                    raise ValueError("Kéo chọn cả hai ô đồ ăn và nước trong cửa sổ FiveM.")
+                frame = grab_bgr(sct, vp)
+                if frame is None:
+                    raise RuntimeError("Chưa chụp được khung hình FiveM.")
+            self._aud_start_meal_scan(frame=frame, selected_region=region)
+
+        self._open_snipper_all_monitors("Kéo sát hai ô đồ ăn và nước, gồm biểu tượng và hai số", _done)
+
+    def _aud_start_meal_scan(self, *, frame: np.ndarray | None = None, selected_region: MealHudRegion | None = None):
+        if self._aud_meal_scan_active or self.app_closing.is_set():
+            return
+        worker: AuditionTurnWorker = self.workers["audition"]
+        region = selected_region or worker.meal_hud_region or DEFAULT_MEAL_HUD_REGION
+        self._aud_meal_scan_active = True
+        self.aud_meal_scan_btn.setEnabled(False)
+        self.aud_meal_region_btn.setEnabled(False)
+        self.aud_meal_values_lbl.setText("Đang quét HUD…" if frame is not None else "Về FiveM trong 3 giây…")
+
+        def _scan():
+            values = None
+            error = ""
+            try:
+                if frame is not None:
+                    values = read_food_water(frame, self.app_closing, region, allow_default=selected_region is None)
+                elif not self.app_closing.wait(3):
+                    with create_mss() as sct:
+                        for attempt in range(2):
+                            if attempt and self.app_closing.wait(0.3):
+                                break
+                            vp = resolve_fivem_viewport(sct)
+                            if not vp["hwnd"] or user32.GetForegroundWindow() != vp["hwnd"]:
+                                if values is None:
+                                    error = "Đưa FiveM ra trước trong lúc quét HUD."
+                                break
+                            shot = grab_bgr(sct, vp)
+                            if shot is None:
+                                error = "Chưa chụp được khung hình FiveM."
+                                continue
+                            latest = read_food_water(shot, self.app_closing, region)
+                            if latest is not None:
+                                last_food, last_water = values or (None, None)
+                                food, water = latest
+                                values = food if food is not None else last_food, water if water is not None else last_water
+                                if None not in values:
+                                    break
+            except Exception as exc:
+                error = str(exc)
+            self.ui_queue.put(("aud_meal_scan", values, selected_region, error))
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _aud_finish_meal_scan(self, values, selected_region, error):
+        self._aud_meal_scan_active = False
+        self.aud_meal_scan_btn.setEnabled(True)
+        self.aud_meal_region_btn.setEnabled(True)
+        self._aud_show_meal_values(values)
+        if values is None:
+            self._append_log(f"[Audition HUD] {error or 'Chưa đọc được ô nào. Giữ HUD hiện trong FiveM rồi quét lại.'}")
+            return
+        if selected_region is not None and None not in values:
+            self.workers["audition"].meal_hud_region = selected_region
+            self.aud_meal_region_btn.setText("Đổi vùng HUD")
+            self._save_turn_params()
+        result = self.aud_meal_values_lbl.text()
+        if selected_region is not None and None in values:
+            result += " · Kéo chọn đủ hai ô để lưu vùng HUD."
+        self._append_log(f"[Audition HUD] {result}")
+
     def _on_aud_room_mode_change(self, idx: int):
         w: AuditionTurnWorker = self.workers["audition"]
         if idx <= 0:
@@ -3004,7 +3179,8 @@ class MapTurnHubWindow(QMainWindow):
             with create_mss() as sct:
                 shot = sct.grab(region)
                 img = np.array(shot)[:, :, :3]
-                cv2.imwrite(str(TPL_ROOM_INFO), img)
+                if not cv2.imwrite(str(TPL_ROOM_INFO), img):
+                    raise OSError(f"Không ghi được {TPL_ROOM_INFO.name}.")
             if TPL_SONG_INROOM.exists():
                 try:
                     TPL_SONG_INROOM.unlink()
@@ -3165,7 +3341,8 @@ class MapTurnHubWindow(QMainWindow):
             with create_mss() as sct:
                 shot = sct.grab(region)
                 img = np.array(shot)[:, :, :3]
-                cv2.imwrite(str(TEMPLATE_PATH), img)
+                if not cv2.imwrite(str(TEMPLATE_PATH), img):
+                    raise OSError(f"Không ghi được {TEMPLATE_PATH.name}.")
             self.vsb_cfg["monitor_index"] = mon_idx
             save_config(self.vsb_cfg)
             self._vsb_sync_monitor_combo(mon_idx)
@@ -3393,54 +3570,50 @@ class MapTurnHubWindow(QMainWindow):
 
     def _open_snipper_all_monitors(self, title: str, on_done):
         """Mở khung kéo chọn đồng thời trên TẤT CẢ các màn hình để người dùng kéo trực tiếp trên màn game."""
+        if self.is_snipping or self.app_closing.is_set():
+            return
         self.is_snipping = True
         self.hide()
+        self._sync_mini_hud()
         finished = False
 
-        def _close_all():
-            for sn in list(self._active_snippers):
-                try:
-                    sn.close()
-                except Exception:
-                    pass
-            self._active_snippers.clear()
-
-        def _make_finish(mon_idx: int):
-            def _finish(region):
-                nonlocal finished
-                if finished:
-                    return
-                finished = True
-                self.is_snipping = False
-                _close_all()
-                on_done(region, mon_idx)
-                self.show()
-                self.raise_()
-
-            return _finish
-
-        def _cancel():
+        def _finish(region=None, mon_idx=0):
             nonlocal finished
             if finished:
                 return
             finished = True
-            self.is_snipping = False
-            _close_all()
-            self.show()
-            self.raise_()
+
+            try:
+                for sn in self._active_snippers:
+                    sn.close()
+                if region is not None and not self.app_closing.is_set():
+                    on_done(region, mon_idx)
+            except Exception as exc:
+                self._append_log(f"[LỖI] Không chụp được vùng đã chọn: {exc}")
+            finally:
+                self._active_snippers.clear()
+                self.is_snipping = False
+                if not self.app_closing.is_set():
+                    self.show()
+                    self.raise_()
+                    self.activateWindow()
+                    self._sync_mini_hud(force_vp=True)
 
         def _spawn():
-            mons_sorted = sorted(self.monitors, key=lambda item: (item[1]["left"], item[1]["top"]))
-            rank_by_idx = {idx: rank for rank, (idx, _m, _p) in enumerate(mons_sorted)}
-            if not self.monitors:
-                mon = self._ccay_current_monitor()
-                self._active_snippers = [ScreenSnipper(title, mon, _make_finish(1), _cancel)]
+            if self.app_closing.is_set():
+                _finish()
                 return
-            self._active_snippers = []
-            for idx, m, _pri in self.monitors:
-                m_copy = {**m, "_spatial_rank": rank_by_idx.get(idx, 0)}
-                sn = ScreenSnipper(f"[Màn {idx}] {title}", m_copy, _make_finish(idx), _cancel)
-                self._active_snippers.append(sn)
+            try:
+                monitors = self.monitors or [(1, self._ccay_current_monitor(), True)]
+                sorted_monitors = sorted(monitors, key=lambda item: (item[1]["left"], item[1]["top"]))
+                rank_by_idx = {idx: rank for rank, (idx, _mon, _primary) in enumerate(sorted_monitors)}
+                for idx, mon, _primary in monitors:
+                    region = {**mon, "_spatial_rank": rank_by_idx[idx]}
+                    sn = ScreenSnipper(f"[Màn {idx}] {title}", region, lambda rect, idx=idx: _finish(rect, idx), _finish)
+                    self._active_snippers.append(sn)
+            except Exception as exc:
+                self._append_log(f"[LỖI] Không mở được khung chọn vùng chụp: {exc}")
+                _finish()
 
         QTimer.singleShot(140, _spawn)
 
@@ -3455,7 +3628,8 @@ class MapTurnHubWindow(QMainWindow):
             with create_mss() as sct:
                 shot = sct.grab(region)
                 img = np.array(shot)[:, :, :3]
-                cv2.imwrite(str(CCAY_TEMPLATE_PATH), img)
+                if not cv2.imwrite(str(CCAY_TEMPLATE_PATH), img):
+                    raise OSError(f"Không ghi được {CCAY_TEMPLATE_PATH.name}.")
             self.ccay_cfg["monitor_idx"] = mon_idx
             save_chat_cay_config(self.ccay_cfg)
             self._ccay_sync_monitor_combo(mon_idx)
@@ -3514,9 +3688,15 @@ class MapTurnHubWindow(QMainWindow):
         save_chat_cay_config(self.ccay_cfg)
 
     def _ccay_test_drop(self):
+        self._finish_stopped_turn()
+        if self.active_running_turn_id not in (None, "chat_cay"):
+            return
         w: ChatCayTurnWorker = self.workers["chat_cay"]
-        self._append_log("[Chặt Cây] Bắt đầu Test Vứt Gỗ (F10)...")
-        w.test_drop_async()
+        result = w.test_drop_async()
+        if self.active_running_turn_id is None:
+            self._track_turn_start("chat_cay", result)
+        elif not result[0]:
+            self._append_log(f"[LỖI] {result[1]}")
 
     # --- Rã Xe Max ---
     def _rx_on_notches_change(self, val: int):
@@ -3538,12 +3718,17 @@ class MapTurnHubWindow(QMainWindow):
 
     # ================= CLEAN SHUTDOWN =================
     def closeEvent(self, event):
-        self.app_closing.set()
-        if hasattr(self, "_save_debounce_timer"):
+        if not self.app_closing.is_set():
+            self.app_closing.set()
             self._save_debounce_timer.stop()
+            self._ui_timer.stop()
+            self._stop_active_turn(silent=True)
+        self._finish_stopped_turn()
+        if self.active_running_turn_id is not None:
+            event.ignore()
+            QTimer.singleShot(50, self.close)
+            return
         self._flush_pending_saves()
-        self._ui_timer.stop()
-        self._stop_active_turn(silent=True)
         try:
             self.mini_hud.close()
         except Exception:
