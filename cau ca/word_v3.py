@@ -48,7 +48,7 @@ CONFIRM_Y = 645
 
 WAIT_AFTER_4 = 1.0
 WAIT_AFTER_CONFIRM = 1.0      # Chờ ngắn sau khi click Confirm để bắt đầu quét
-WAIT_FOR_LAKE_TIMEOUT = 25.0  # Thời gian chờ minigame hồ nước xuất hiện (10 giây)
+WAIT_FOR_LAKE_TIMEOUT = 20.0  # Thời gian chờ minigame hồ nước xuất hiện (10 giây)
 WAIT_BETWEEN_CYCLES = 3.0     # Nghỉ sau khi câu xong 1 con cá
 
 # Tọa độ vùng hồ nước (ROI)
