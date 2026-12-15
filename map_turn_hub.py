@@ -71,6 +71,7 @@ from hub_core.audition_needs import (
     read_food_water,
 )
 from hub_core.audition_room import TPL_ROOM_INFO, TPL_SONG_INROOM
+from hub_core.live_preview import LivePreviewDialog
 from hub_core.turn_audition import AuditionTurnWorker
 from hub_core.turn_cau_ca import CauCaTurnWorker
 from hub_core.turn_chat_cay import (
@@ -103,9 +104,12 @@ from hub_core.win32_utils import (
     VK_OEM_4,
     VK_OEM_6,
     create_mss,
+    get_global_monitor_idx,
     grab_bgr,
     is_admin,
+    list_all_monitors,
     resolve_fivem_viewport,
+    set_global_monitor_idx,
     user32,
     vk_to_name,
 )
@@ -622,10 +626,15 @@ class MapTurnHubWindow(QMainWindow):
         self._last_hud_vp_check = 0.0
         self._cached_hud_vp: dict | None = None
 
-        # Shared config for Vắt Sữa Bò & Chặt Cây
+        # Shared config for Vắt Sữa Bò & Chặt Cây & Global Multi-Monitor
         self.vsb_cfg = load_config()
         self.ccay_cfg = load_chat_cay_config()
         self.monitors = list_monitors()
+        self.global_monitor_idx = max(0, int(self.hub_cfg.get("global_monitor_idx", 0) or 0))
+        if self.global_monitor_idx > len(self.monitors):
+            self.global_monitor_idx = 0
+        set_global_monitor_idx(self.global_monitor_idx)
+        self._live_preview_dlg: LivePreviewDialog | None = None
         if self.vsb_cfg.get("monitor_index") is None:
             self.vsb_cfg["monitor_index"] = 0
             save_config(self.vsb_cfg)
@@ -730,6 +739,13 @@ class MapTurnHubWindow(QMainWindow):
         # Install event filter on application to track mouse near window edges for 8-way resize
         self.root.setMouseTracking(True)
         self.root.installEventFilter(self)
+
+        # Tự động làm mới danh sách màn hình khi người dùng cắm/rút màn phụ hoặc đổi chế độ hiển thị (Win+P)
+        qapp = QGuiApplication.instance()
+        if qapp is not None:
+            qapp.screenAdded.connect(lambda *_a: QTimer.singleShot(180, self._refresh_all_monitor_lists))
+            qapp.screenRemoved.connect(lambda *_a: QTimer.singleShot(180, self._refresh_all_monitor_lists))
+            qapp.primaryScreenChanged.connect(lambda *_a: QTimer.singleShot(180, self._refresh_all_monitor_lists))
 
     # ================= NATIVE DWM MOVE / RESIZE & MIXED-DPI GUARD =================
     def _apply_dwm_rounded_corners(self):
@@ -1168,6 +1184,20 @@ class MapTurnHubWindow(QMainWindow):
         self.tb_lay.addWidget(self.zoom_bar)
         self.tb_lay.addSpacing(4)
 
+        self.btn_live_preview = QPushButton("🔴 LIVE XEM")
+        self.btn_live_preview.setObjectName("ZoomPctBtn")
+        self.btn_live_preview.setToolTip(
+            "Mở cửa sổ LIVE XEM trực tiếp màn hình game đang quét, đổi màn hình nóng & chấm/kéo vùng trực tiếp!"
+        )
+        self.btn_live_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_live_preview.setStyleSheet(
+            "background: rgba(225, 29, 72, 0.24); border: 1px solid #f43f5e; "
+            "border-radius: 7px; color: #fecdd3; font-weight: 800; padding: 2px 9px;"
+        )
+        self.btn_live_preview.clicked.connect(self._open_live_preview)
+        self.tb_lay.addWidget(self.btn_live_preview)
+        self.tb_lay.addSpacing(4)
+
         self.btn_settings = QPushButton("⚙ Phím && HUD")
         self.btn_settings.setObjectName("ZoomPctBtn")
         self.btn_settings.setToolTip("Đổi phím nóng Bật/Tắt (F2, ~, Mouse4...) & cài đặt thanh Mini HUD")
@@ -1296,7 +1326,7 @@ class MapTurnHubWindow(QMainWindow):
         ver_bars = QLabel("///")
         ver_bars.setStyleSheet("color: #7c3aed; font-size: 10px; font-weight: 900;")
         ver_row.addWidget(ver_bars)
-        self.ver_txt = QLabel("Map Turn Hub v2.2")
+        self.ver_txt = QLabel("Map Turn Hub v2.4 • Multi-Monitor Live")
         ver_row.addWidget(self.ver_txt)
         ver_row.addStretch()
         self.sb_lay.addLayout(ver_row)
@@ -1797,6 +1827,23 @@ class MapTurnHubWindow(QMainWindow):
         rst_reg.clicked.connect(self._vsb_reset_region)
         self._scalable_action_btns.append((rst_reg, 26))
         mr.addWidget(rst_reg)
+
+        vsb_ref_mon = QPushButton("🔄")
+        vsb_ref_mon.setObjectName("CyberSubBtn")
+        vsb_ref_mon.setFixedWidth(28)
+        vsb_ref_mon.setToolTip("Quét lại danh sách màn hình khi vừa cắm/đổi màn mới")
+        vsb_ref_mon.setCursor(Qt.CursorShape.PointingHandCursor)
+        vsb_ref_mon.clicked.connect(self._refresh_all_monitor_lists)
+        self._scalable_action_btns.append((vsb_ref_mon, 26))
+        mr.addWidget(vsb_ref_mon)
+
+        vsb_live_btn = QPushButton("🔴 Live")
+        vsb_live_btn.setObjectName("CyberActionBtn")
+        vsb_live_btn.setToolTip("Xem trực tiếp màn hình & vùng quét Vắt Sữa Bò theo thời gian thực")
+        vsb_live_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        vsb_live_btn.clicked.connect(self._open_live_preview)
+        self._scalable_action_btns.append((vsb_live_btn, 26))
+        mr.addWidget(vsb_live_btn)
         tc_lay.addLayout(mr)
 
         # Hàng 3: Ảnh kiểm tra thực tế (vẽ cả khung Xanh vùng [E] và khung Tím vùng Minigame!)
@@ -1908,14 +1955,46 @@ class MapTurnHubWindow(QMainWindow):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 2, 4, 2)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         cfg_card = QFrame()
         cfg_card.setObjectName("SubRowCard")
         cl = QVBoxLayout(cfg_card)
-        cl.setContentsMargins(10, 8, 10, 8)
-        cl.setSpacing(8)
+        cl.setContentsMargins(10, 6, 10, 7)
+        cl.setSpacing(6)
 
+        # Hàng 0: Chọn Màn Hình Đa Màn + Quét lại màn + Nút 🔴 LIVE XEM
+        r0 = QHBoxLayout()
+        r0.setSpacing(6)
+        r0.addWidget(QLabel("Màn hình:"))
+        self.cc_mon_labels = ["Tự động (bám theo FiveM)"] + self.monitor_labels
+        self.cc_mon_combo = QComboBox()
+        self.cc_mon_combo.addItems(self.cc_mon_labels)
+        cur_gm = self.global_monitor_idx if 0 <= self.global_monitor_idx < len(self.cc_mon_labels) else 0
+        self.cc_mon_combo.setCurrentIndex(cur_gm)
+        self.cc_mon_combo.currentIndexChanged.connect(self._cc_on_monitor_change)
+        r0.addWidget(self.cc_mon_combo, 1)
+
+        cc_ref_btn = QPushButton("🔄 Quét màn")
+        cc_ref_btn.setObjectName("CyberSubBtn")
+        cc_ref_btn.setToolTip("Cập nhật lại danh sách màn hình ngay khi vừa cắm/đổi màn khác")
+        cc_ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cc_ref_btn.clicked.connect(self._refresh_all_monitor_lists)
+        self._scalable_action_btns.append((cc_ref_btn, 27))
+        r0.addWidget(cc_ref_btn)
+
+        cc_live_btn = QPushButton("🔴 LIVE XEM HỒ & CÁ")
+        cc_live_btn.setObjectName("CyberActionBtn")
+        cc_live_btn.setToolTip(
+            "Mở khung xem trực tiếp màn hình đang quét, thấy rõ điểm Confirm, khung Hồ nước & vòng ngắm Cá!"
+        )
+        cc_live_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cc_live_btn.clicked.connect(self._open_live_preview)
+        self._scalable_action_btns.append((cc_live_btn, 27))
+        r0.addWidget(cc_live_btn)
+        cl.addLayout(r0)
+
+        # Hàng 1: Tọa độ CONFIRM + Chấm điểm trực tiếp + Áp dụng + Mặc định
         r1 = QHBoxLayout()
         r1.setSpacing(6)
         r1.addWidget(QLabel("CONFIRM (X, Y):"))
@@ -1924,32 +2003,41 @@ class MapTurnHubWindow(QMainWindow):
         r1.addWidget(self.cc_cx_edit)
         r1.addWidget(self.cc_cy_edit)
 
+        pick_cf_btn = QPushButton("🎯 Chấm Confirm")
+        pick_cf_btn.setObjectName("CyberActionBtn")
+        pick_cf_btn.setToolTip("Click trực tiếp lên nút CONFIRM trên bất kỳ màn hình nào để lấy chuẩn tọa độ!")
+        pick_cf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pick_cf_btn.clicked.connect(self._cc_pick_confirm_point)
+        self._scalable_action_btns.append((pick_cf_btn, 27))
+        r1.addWidget(pick_cf_btn)
+
         apply_btn = QPushButton("Áp dụng")
-        apply_btn.setObjectName("CyberActionBtn")
+        apply_btn.setObjectName("CyberSubBtn")
         apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         apply_btn.clicked.connect(self._cc_apply_settings)
-        self._scalable_action_btns.append((apply_btn, 30))
+        self._scalable_action_btns.append((apply_btn, 27))
         r1.addWidget(apply_btn)
 
         def_btn = QPushButton("Mặc định")
         def_btn.setObjectName("CyberSubBtn")
         def_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         def_btn.clicked.connect(self._cc_reset_defaults)
-        self._scalable_action_btns.append((def_btn, 30))
+        self._scalable_action_btns.append((def_btn, 27))
         r1.addWidget(def_btn)
         r1.addStretch()
         cl.addLayout(r1)
 
+        # Hàng 2: Vùng hồ nước
         r2 = QHBoxLayout()
-        self.cc_roi_lbl = QLabel("Vùng hồ: Tự động co giãn theo cửa sổ FiveM (gốc 1080p)")
+        self.cc_roi_lbl = QLabel("Vùng hồ: Tự động co giãn đa màn hình & độ phân giải")
         self.cc_roi_lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
         r2.addWidget(self.cc_roi_lbl)
         r2.addStretch()
-        roi_btn = QPushButton("Kéo chọn vùng hồ")
+        roi_btn = QPushButton("🔲 Kéo chọn vùng hồ")
         roi_btn.setObjectName("CyberSubBtn")
         roi_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         roi_btn.clicked.connect(self._cc_select_roi)
-        self._scalable_action_btns.append((roi_btn, 28))
+        self._scalable_action_btns.append((roi_btn, 27))
         r2.addWidget(roi_btn)
         cl.addLayout(r2)
         lay.addWidget(cfg_card)
@@ -1982,9 +2070,8 @@ class MapTurnHubWindow(QMainWindow):
         self.cc_info_ico = QLabel()
         il.addWidget(self.cc_info_ico, 0, Qt.AlignmentFlag.AlignTop)
         self.cc_info_txt = QLabel(
-            "• Bước 1: Nhấn phím 4 để bắt đầu câu.\n"
-            "• Bước 2: Chờ 1s -> Click nút CONFIRM.\n"
-            "• Bước 3: Chờ hồ nước xuất hiện -> Tự di chuột bám cá 2 lượt rồi lặp lại."
+            "• Đổi sang màn hình khác? Bấm [🔴 LIVE XEM HỒ & CÁ] để xem trực tiếp màn đang quét, đổi Màn 1/2 nóng hoặc chấm thẳng nút CONFIRM & kéo VÙNG HỒ ngay trên Live!\n"
+            "• Quy trình: Nhấn phím 4 → Chờ 1s Click CONFIRM → Quét hồ nước & tự di chuột bám cá 2 lượt rồi lặp lại."
         )
         self.cc_info_txt.setWordWrap(True)
         il.addWidget(self.cc_info_txt, 1)
@@ -2170,6 +2257,23 @@ class MapTurnHubWindow(QMainWindow):
         rst_reg.clicked.connect(self._ccay_reset_region)
         self._scalable_action_btns.append((rst_reg, 26))
         mr.addWidget(rst_reg)
+
+        ccay_ref_mon = QPushButton("🔄")
+        ccay_ref_mon.setObjectName("CyberSubBtn")
+        ccay_ref_mon.setFixedWidth(28)
+        ccay_ref_mon.setToolTip("Quét lại danh sách màn hình khi vừa cắm/đổi màn mới")
+        ccay_ref_mon.setCursor(Qt.CursorShape.PointingHandCursor)
+        ccay_ref_mon.clicked.connect(self._refresh_all_monitor_lists)
+        self._scalable_action_btns.append((ccay_ref_mon, 26))
+        mr.addWidget(ccay_ref_mon)
+
+        ccay_live_btn = QPushButton("🔴 Live")
+        ccay_live_btn.setObjectName("CyberActionBtn")
+        ccay_live_btn.setToolTip("Xem trực tiếp màn hình & vùng quét Chặt Cây theo thời gian thực")
+        ccay_live_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ccay_live_btn.clicked.connect(self._open_live_preview)
+        self._scalable_action_btns.append((ccay_live_btn, 26))
+        mr.addWidget(ccay_live_btn)
         tc_lay.addLayout(mr)
 
         # Hàng 3: Ảnh kiểm tra vùng quét thực tế (gọn gàng, không trùng nhãn)
@@ -2517,10 +2621,24 @@ class MapTurnHubWindow(QMainWindow):
         cc = tp.get("cau_ca", {})
         if isinstance(cc, dict):
             w_cc: CauCaTurnWorker = self.workers["cau_ca"]
+            m_cc = max(0, int(cc.get("monitor_idx", self.global_monitor_idx) or 0))
+            if m_cc > len(self.monitors):
+                m_cc = 0
+            w_cc.monitor_idx = m_cc
+            if 0 <= m_cc < self.cc_mon_combo.count():
+                self.cc_mon_combo.blockSignals(True)
+                self.cc_mon_combo.setCurrentIndex(m_cc)
+                self.cc_mon_combo.blockSignals(False)
             if "confirm_x" in cc and "confirm_y" in cc:
                 w_cc.confirm_x = int(cc["confirm_x"])
                 w_cc.confirm_y = int(cc["confirm_y"])
                 w_cc.custom_confirm = bool(cc.get("custom_confirm", False))
+                crel = cc.get("confirm_rel")
+                if isinstance(crel, (list, tuple)) and len(crel) == 2:
+                    w_cc.confirm_rel = (float(crel[0]), float(crel[1]))
+                cvp = cc.get("confirm_vp_rect")
+                if isinstance(cvp, (list, tuple)) and len(cvp) == 4:
+                    w_cc.confirm_vp_rect = tuple(int(v) for v in cvp)
                 self.cc_cx_edit.setText(str(w_cc.confirm_x))
                 self.cc_cy_edit.setText(str(w_cc.confirm_y))
             if cc.get("custom_roi") and all(k in cc for k in ("roi_left", "roi_top", "roi_right", "roi_bottom")):
@@ -2529,8 +2647,14 @@ class MapTurnHubWindow(QMainWindow):
                 w_cc.roi_right = int(cc["roi_right"])
                 w_cc.roi_bottom = int(cc["roi_bottom"])
                 w_cc.custom_roi = True
+                rrel = cc.get("roi_rel")
+                if isinstance(rrel, (list, tuple)) and len(rrel) == 4:
+                    w_cc.roi_rel = tuple(float(v) for v in rrel)
+                rvp = cc.get("roi_vp_rect")
+                if isinstance(rvp, (list, tuple)) and len(rvp) == 4:
+                    w_cc.roi_vp_rect = tuple(int(v) for v in rvp)
                 self.cc_roi_lbl.setText(
-                    f"Vùng hồ riêng: ({w_cc.roi_left}, {w_cc.roi_top}) → ({w_cc.roi_right}, {w_cc.roi_bottom})"
+                    f"Vùng hồ riêng (tự theo màn): ({w_cc.roi_left}, {w_cc.roi_top}) → ({w_cc.roi_right}, {w_cc.roi_bottom})"
                 )
             if "wait_between_cycles" in cc:
                 wt = max(0.5, min(10.0, float(cc["wait_between_cycles"])))
@@ -2592,14 +2716,19 @@ class MapTurnHubWindow(QMainWindow):
                 "limit_high_50pct": w_sr.limit_high_50pct,
             },
             "cau_ca": {
+                "monitor_idx": w_cc.monitor_idx,
                 "confirm_x": w_cc.confirm_x,
                 "confirm_y": w_cc.confirm_y,
                 "custom_confirm": w_cc.custom_confirm,
+                "confirm_rel": list(w_cc.confirm_rel) if w_cc.confirm_rel else None,
+                "confirm_vp_rect": list(w_cc.confirm_vp_rect) if w_cc.confirm_vp_rect else None,
                 "roi_left": w_cc.roi_left,
                 "roi_top": w_cc.roi_top,
                 "roi_right": w_cc.roi_right,
                 "roi_bottom": w_cc.roi_bottom,
                 "custom_roi": w_cc.custom_roi,
+                "roi_rel": list(w_cc.roi_rel) if w_cc.roi_rel else None,
+                "roi_vp_rect": list(w_cc.roi_vp_rect) if w_cc.roi_vp_rect else None,
                 "wait_between_cycles": w_cc.wait_between_cycles,
             },
             "mo_rac": {
@@ -2660,6 +2789,8 @@ class MapTurnHubWindow(QMainWindow):
         self.settings_stack.setCurrentIndex(self.panel_indices[turn_id])
 
         self._refresh_run_state_ui()
+        if self._live_preview_dlg is not None and self._live_preview_dlg.isVisible():
+            self._live_preview_dlg.sync_turn_context()
         if not initial:
             self.hub_cfg["selected_turn_id"] = turn_id
             save_hub_settings(self.hub_cfg)
@@ -3004,6 +3135,8 @@ class MapTurnHubWindow(QMainWindow):
 
         replacements = [
             ("[HUB]", '<span style="color:#38bdf8; font-weight:700;">[HUB]</span>'),
+            ("[Đa Màn Hình]", '<span style="color:#38bdf8; font-weight:700;">[Đa Màn Hình]</span>'),
+            ("[LIVE XEM", '<span style="color:#fb7185; font-weight:700;">[LIVE XEM</span>'),
             ("[+]", '<span style="color:#4ade80; font-weight:700;">[+]</span>'),
             ("[-]", '<span style="color:#fb923c; font-weight:700;">[-]</span>'),
             ("[OK]", '<span style="color:#4ade80; font-weight:700;">[OK]</span>'),
@@ -3175,6 +3308,12 @@ class MapTurnHubWindow(QMainWindow):
 
     def _aud_capture_room_tpl(self):
         def _done(region, mon_idx: int):
+            if region["width"] > 650 or region["height"] > 320:
+                self._append_log(
+                    f"[Auto Phòng] Vùng chụp ({region['width']}x{region['height']}) quá lớn! "
+                    f"Chỉ kéo sát dòng tên bài hát (VD: Anesthesia), hoặc mở [🔴 LIVE XEM] để kiểm tra màn hình."
+                )
+                return
             os.makedirs(TPL_ROOM_INFO.parent, exist_ok=True)
             with create_mss() as sct:
                 shot = sct.grab(region)
@@ -3424,51 +3563,242 @@ class MapTurnHubWindow(QMainWindow):
         self.vsb_cfg["once_per_appear"] = self.vsb_once_cb.isChecked()
         save_config(self.vsb_cfg)
 
+    # --- Đa màn hình & Cửa sổ 🔴 LIVE XEM ---
+    def _refresh_all_monitor_lists(self) -> list[tuple[int, dict, bool]]:
+        self.monitors = list_all_monitors(force_refresh=True)
+        self.monitor_labels = [
+            f"Màn {idx} ({m['width']}x{m['height']}{' - Chính' if pri else ''})"
+            for idx, m, pri in self.monitors
+        ] or ["Màn 1"]
+
+        full_labels = ["Tự động (bám theo FiveM)"] + self.monitor_labels
+        for combo, cur_val in (
+            (getattr(self, "cc_mon_combo", None), self.workers["cau_ca"].monitor_idx),
+            (getattr(self, "vsb_mon_combo", None), int(self.vsb_cfg.get("monitor_index", 0) or 0)),
+            (getattr(self, "ccay_mon_combo", None), int(self.ccay_cfg.get("monitor_idx", 0) or 0)),
+        ):
+            if combo is not None:
+                safe_pos = cur_val if 0 <= cur_val < len(full_labels) else 0
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItems(full_labels)
+                combo.setCurrentIndex(safe_pos)
+                combo.blockSignals(False)
+
+        self.vsb_mon_labels = list(full_labels)
+        self.ccay_mon_labels = list(full_labels)
+        self.cc_mon_labels = list(full_labels)
+
+        if self.global_monitor_idx > len(self.monitors):
+            self._set_hub_global_monitor(0, announce=False)
+
+        if self._live_preview_dlg is not None:
+            self._live_preview_dlg.reload_monitors_ui(sync_only=True)
+
+        self._sync_mini_hud(force_vp=True)
+        self._append_log(
+            f"[Đa Màn Hình] Đã nhận diện {len(self.monitors)} màn hình: " + " | ".join(self.monitor_labels)
+        )
+        return self.monitors
+
+    def _set_hub_global_monitor(self, mon_idx: int, announce: bool = True) -> None:
+        idx = max(0, int(mon_idx or 0))
+        if idx > len(self.monitors):
+            idx = 0
+        self.global_monitor_idx = idx
+        set_global_monitor_idx(idx)
+        self.hub_cfg["global_monitor_idx"] = idx
+        save_hub_settings(self.hub_cfg)
+
+        # Đồng bộ luôn cho Câu Cá, Vắt Sữa Bò & Chặt Cây để đổi màn 1 lần là tất cả ăn ngay!
+        w_cc: CauCaTurnWorker = self.workers["cau_ca"]
+        w_cc.monitor_idx = idx
+        if hasattr(self, "cc_mon_combo") and 0 <= idx < self.cc_mon_combo.count():
+            self.cc_mon_combo.blockSignals(True)
+            self.cc_mon_combo.setCurrentIndex(idx)
+            self.cc_mon_combo.blockSignals(False)
+
+        self.vsb_cfg["monitor_index"] = idx
+        save_config(self.vsb_cfg)
+        self._vsb_sync_monitor_combo(idx)
+
+        self.ccay_cfg["monitor_idx"] = idx
+        save_chat_cay_config(self.ccay_cfg)
+        self._ccay_sync_monitor_combo(idx)
+
+        if self._live_preview_dlg is not None:
+            self._live_preview_dlg.sync_selected_monitor(idx)
+
+        self._save_turn_params()
+        self._sync_mini_hud(force_vp=True)
+        if announce:
+            lbl = self.cc_mon_labels[idx] if idx < len(self.cc_mon_labels) else f"Màn {idx}"
+            self._append_log(f"[Đa Màn Hình] Đã chuyển mục tiêu quét sang: {lbl}")
+
+    def _open_live_preview(self):
+        self.monitors = list_all_monitors(force_refresh=True)
+        if self._live_preview_dlg is None:
+            self._live_preview_dlg = LivePreviewDialog(
+                parent=self,
+                get_selected_turn=lambda: self.selected_turn_id,
+                workers=self.workers,
+                on_monitor_selected=lambda idx: self._set_hub_global_monitor(idx, announce=True),
+                on_refresh_monitors=self._refresh_all_monitor_lists,
+                on_apply_point=self._on_live_point_picked,
+                on_apply_rect=self._on_live_rect_picked,
+                on_reset_auto=self._on_live_reset_auto,
+                on_screen_snip=self._on_live_screen_snip,
+            )
+        self._live_preview_dlg.sync_turn_context()
+        self._live_preview_dlg.show()
+        self._live_preview_dlg.raise_()
+        self._live_preview_dlg.activateWindow()
+
+    def _on_live_point_picked(self, tid: str, px: int, py: int, vp_info: dict):
+        if tid == "cau_ca":
+            w_cc: CauCaTurnWorker = self.workers["cau_ca"]
+            w_cc.set_custom_confirm(px, py, vp=vp_info)
+            self.cc_cx_edit.setText(str(px))
+            self.cc_cy_edit.setText(str(py))
+            self._save_turn_params()
+            self._append_log(f"[LIVE XEM • Câu Cá] Đã chấm nút CONFIRM chuẩn tại ({px}, {py}) (tự co giãn khi đổi màn)!")
+
+    def _on_live_rect_picked(self, tid: str, reg: dict, vp_info: dict):
+        if tid == "cau_ca":
+            w_cc: CauCaTurnWorker = self.workers["cau_ca"]
+            w_cc.set_custom_roi(
+                reg["left"],
+                reg["top"],
+                reg["left"] + reg["width"],
+                reg["top"] + reg["height"],
+                vp=vp_info,
+            )
+            self.cc_roi_lbl.setText(
+                f"Vùng hồ riêng (tự theo màn): ({w_cc.roi_left}, {w_cc.roi_top}) → ({w_cc.roi_right}, {w_cc.roi_bottom})"
+            )
+            self._save_turn_params()
+            self._append_log(
+                f"[LIVE XEM • Câu Cá] Đã khóa VÙNG HỒ ({reg['width']}x{reg['height']}) tại ({reg['left']}, {reg['top']})!"
+            )
+        elif tid == "vat_sua_bo":
+            self.vsb_cfg["region"] = reg
+            save_config(self.vsb_cfg)
+            self.vsb_region_btn.setText(self._vsb_region_btn_text())
+            self._append_log(f"[LIVE XEM • Vắt Sữa Bò] Đã chọn vùng [E]: {reg['width']}x{reg['height']}")
+            self._vsb_snap_test()
+        elif tid == "chat_cay":
+            self.ccay_cfg["region"] = reg
+            save_chat_cay_config(self.ccay_cfg)
+            self.ccay_region_btn.setText(self._ccay_region_btn_text())
+            self._append_log(f"[LIVE XEM • Chặt Cây] Đã chọn vùng [E]: {reg['width']}x{reg['height']}")
+            self._ccay_snap_test()
+        elif tid == "audition":
+            region_hud = meal_hud_region_from_screen(reg, vp_info)
+            if region_hud is not None:
+                self.workers["audition"].meal_hud_region = region_hud
+                self.aud_meal_region_btn.setText("Đổi vùng HUD")
+                self._save_turn_params()
+                self._append_log("[LIVE XEM • Audition] Đã cập nhật vùng HUD Ăn/Uống!")
+
+    def _on_live_reset_auto(self, tid: str):
+        if tid == "cau_ca":
+            self._cc_reset_defaults()
+        elif tid == "vat_sua_bo":
+            self._vsb_reset_region()
+            self._vsb_reset_mg_region()
+        elif tid == "chat_cay":
+            self._ccay_reset_region()
+        elif tid == "audition":
+            self.workers["audition"].meal_hud_region = None
+            self.aud_meal_region_btn.setText("Chọn vùng HUD")
+            self._save_turn_params()
+            self._append_log("[Audition] Đã đặt vùng HUD về tự động theo màn hình.")
+
+    def _on_live_screen_snip(self, tid: str):
+        if tid == "cau_ca":
+            self._cc_select_roi()
+        elif tid == "vat_sua_bo":
+            self._vsb_select_region()
+        elif tid == "chat_cay":
+            self._ccay_select_region()
+        elif tid == "audition":
+            self._aud_select_meal_hud()
+
     # --- Câu Cá ---
+    def _cc_on_monitor_change(self, pos: int):
+        idx = max(0, int(pos))
+        self._set_hub_global_monitor(idx, announce=True)
+
+    def _cc_pick_confirm_point(self):
+        w: CauCaTurnWorker = self.workers["cau_ca"]
+
+        def _done(region, mon_idx: int):
+            px, py = int(region["left"]), int(region["top"])
+            with create_mss() as sct:
+                vp = resolve_fivem_viewport(sct, monitor_idx=w.monitor_idx or mon_idx)
+            w.set_custom_confirm(px, py, vp=vp)
+            self.cc_cx_edit.setText(str(px))
+            self.cc_cy_edit.setText(str(py))
+            self._save_turn_params()
+            self._append_log(
+                f"[Câu Cá] Đã chấm nút Confirm trên Màn {mon_idx}: ({px}, {py}) (tự co giãn khi đổi màn!)"
+            )
+
+        self._open_snipper_all_monitors("Click chuột trái vào đúng nút CONFIRM trong game", _done, point_mode=True)
+
     def _cc_apply_settings(self):
         w: CauCaTurnWorker = self.workers["cau_ca"]
         try:
-            w.confirm_x = int(self.cc_cx_edit.text().strip())
-            w.confirm_y = int(self.cc_cy_edit.text().strip())
-            w.custom_confirm = (w.confirm_x, w.confirm_y) != (w.BASE_CONFIRM_X, w.BASE_CONFIRM_Y)
+            cx_in = int(self.cc_cx_edit.text().strip())
+            cy_in = int(self.cc_cy_edit.text().strip())
+            if (cx_in, cy_in) == (w.BASE_CONFIRM_X, w.BASE_CONFIRM_Y):
+                w.confirm_x, w.confirm_y = cx_in, cy_in
+                w.custom_confirm = False
+                w.confirm_rel = None
+                w.confirm_vp_rect = None
+            else:
+                with create_mss() as sct:
+                    vp = resolve_fivem_viewport(sct, monitor_idx=w.monitor_idx)
+                w.set_custom_confirm(cx_in, cy_in, vp=vp)
             self._save_turn_params()
-            mode = "cố định thủ công" if w.custom_confirm else "Auto-Scale theo cửa sổ FiveM"
+            mode = "tự nhớ tỷ lệ màn hình" if w.custom_confirm else "Auto-Scale theo cửa sổ FiveM"
             self._append_log(f"[Câu Cá] Đã cập nhật nút Confirm: ({w.confirm_x}, {w.confirm_y}) [{mode}]")
         except ValueError:
             self._append_log("[LỖI] Tọa độ X/Y không hợp lệ, vui lòng nhập số nguyên!")
 
     def _cc_reset_defaults(self):
         w: CauCaTurnWorker = self.workers["cau_ca"]
-        w.confirm_x, w.confirm_y = w.BASE_CONFIRM_X, w.BASE_CONFIRM_Y
-        w.custom_confirm = False
-        w.roi_left, w.roi_top, w.roi_right, w.roi_bottom = w.BASE_ROI
-        w.custom_roi = False
+        w.reset_to_auto()
         w.wait_between_cycles = 3.0
         self.cc_cx_edit.setText(str(w.BASE_CONFIRM_X))
         self.cc_cy_edit.setText(str(w.BASE_CONFIRM_Y))
         self.cc_wait_slider.setValue(30)
-        self.cc_roi_lbl.setText("Vùng hồ: Tự động co giãn theo cửa sổ FiveM (gốc 1080p)")
+        self.cc_roi_lbl.setText("Vùng hồ: Tự động co giãn đa màn hình & độ phân giải")
         self._save_turn_params()
-        self._append_log("[Câu Cá] Đã đặt lại chế độ Auto-Scale tự động theo cửa sổ FiveM.")
+        self._append_log("[Câu Cá] Đã đặt lại chế độ Auto-Scale tự động theo mọi màn hình FiveM.")
 
     def _cc_select_roi(self):
         w: CauCaTurnWorker = self.workers["cau_ca"]
 
-        def _done(region):
-            w.roi_left = region["left"]
-            w.roi_top = region["top"]
-            w.roi_right = region["left"] + region["width"]
-            w.roi_bottom = region["top"] + region["height"]
-            w.custom_roi = True
+        def _done(region, mon_idx: int):
+            with create_mss() as sct:
+                vp = resolve_fivem_viewport(sct, monitor_idx=w.monitor_idx or mon_idx)
+            w.set_custom_roi(
+                region["left"],
+                region["top"],
+                region["left"] + region["width"],
+                region["top"] + region["height"],
+                vp=vp,
+            )
             self.cc_roi_lbl.setText(
-                f"Vùng hồ riêng: ({w.roi_left}, {w.roi_top}) → ({w.roi_right}, {w.roi_bottom})"
+                f"Vùng hồ riêng (tự theo màn): ({w.roi_left}, {w.roi_top}) → ({w.roi_right}, {w.roi_bottom})"
             )
             self._save_turn_params()
             self._append_log(
-                f"[Câu Cá] Đã đặt vùng hồ riêng: ({w.roi_left}, {w.roi_top}) -> ({w.roi_right}, {w.roi_bottom})"
+                f"[Câu Cá] Đã đặt vùng hồ trên Màn {mon_idx}: ({w.roi_left}, {w.roi_top}) -> ({w.roi_right}, {w.roi_bottom})"
             )
 
-        self._open_snipper("Kéo chọn vùng hồ nước minigame Câu Cá", _done)
+        self._open_snipper_all_monitors("Kéo chọn vùng hồ nước minigame Câu Cá", _done)
 
     def _cc_on_wait_change(self, val: int):
         w: CauCaTurnWorker = self.workers["cau_ca"]
@@ -3568,11 +3898,14 @@ class MapTurnHubWindow(QMainWindow):
         self.ccay_tpl_preview.setText("")
         self.ccay_tpl_preview.setPixmap(pm)
 
-    def _open_snipper_all_monitors(self, title: str, on_done):
-        """Mở khung kéo chọn đồng thời trên TẤT CẢ các màn hình để người dùng kéo trực tiếp trên màn game."""
+    def _open_snipper_all_monitors(self, title: str, on_done, point_mode: bool = False):
+        """Mở khung kéo chọn / chấm điểm đồng thời trên TẤT CẢ các màn hình hiện tại (tự quét màn mới nhất)."""
         if self.is_snipping or self.app_closing.is_set():
             return
         self.is_snipping = True
+        live_was_open = bool(self._live_preview_dlg is not None and self._live_preview_dlg.isVisible())
+        if live_was_open and self._live_preview_dlg is not None:
+            self._live_preview_dlg.hide()
         self.hide()
         self._sync_mini_hud()
         finished = False
@@ -3597,6 +3930,9 @@ class MapTurnHubWindow(QMainWindow):
                     self.show()
                     self.raise_()
                     self.activateWindow()
+                    if live_was_open and self._live_preview_dlg is not None:
+                        self._live_preview_dlg.show()
+                        self._live_preview_dlg.raise_()
                     self._sync_mini_hud(force_vp=True)
 
         def _spawn():
@@ -3604,12 +3940,19 @@ class MapTurnHubWindow(QMainWindow):
                 _finish()
                 return
             try:
+                self.monitors = list_all_monitors(force_refresh=True)
                 monitors = self.monitors or [(1, self._ccay_current_monitor(), True)]
                 sorted_monitors = sorted(monitors, key=lambda item: (item[1]["left"], item[1]["top"]))
                 rank_by_idx = {idx: rank for rank, (idx, _mon, _primary) in enumerate(sorted_monitors)}
                 for idx, mon, _primary in monitors:
                     region = {**mon, "_spatial_rank": rank_by_idx[idx]}
-                    sn = ScreenSnipper(f"[Màn {idx}] {title}", region, lambda rect, idx=idx: _finish(rect, idx), _finish)
+                    sn = ScreenSnipper(
+                        f"[Màn {idx}] {title}",
+                        region,
+                        lambda rect, idx=idx: _finish(rect, idx),
+                        _finish,
+                        point_mode=point_mode,
+                    )
                     self._active_snippers.append(sn)
             except Exception as exc:
                 self._append_log(f"[LỖI] Không mở được khung chọn vùng chụp: {exc}")
@@ -3729,6 +4072,11 @@ class MapTurnHubWindow(QMainWindow):
             QTimer.singleShot(50, self.close)
             return
         self._flush_pending_saves()
+        try:
+            if self._live_preview_dlg is not None:
+                self._live_preview_dlg.close()
+        except Exception:
+            pass
         try:
             self.mini_hud.close()
         except Exception:
