@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
-from .win32_utils import BaseTurnWorker, user32
+from .win32_utils import BaseTurnWorker, resolve_fivem_viewport, user32
 
 _ENGINE_PATH = Path(__file__).resolve().parent.parent / "audition" / "speed_rhythm.py"
 _spec = importlib.util.spec_from_file_location("speed_rhythm_engine", _ENGINE_PATH)
@@ -67,5 +67,6 @@ class SpeedRhythmTurnWorker(BaseTurnWorker):
             debug_request=self.debug_request,
             debug_dir=self.debug_dir,
             is_paused=self._is_hub_focused,
+            get_viewport=resolve_fivem_viewport,
         )
         self._engine.run()

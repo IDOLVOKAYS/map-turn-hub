@@ -859,12 +859,14 @@ class ScreenSnipper(QWidget):
         monitor: dict,
         on_done: Callable[[dict], None],
         on_cancel: Optional[Callable[[], None]] = None,
+        point_mode: bool = False,
     ):
         super().__init__(None)
         self.title_text = title_text
         self.monitor = monitor
         self.on_done = on_done
         self.on_cancel = on_cancel
+        self.point_mode = bool(point_mode)
 
         self._dragging = False
         self._start = QPoint()
@@ -925,8 +927,14 @@ class ScreenSnipper(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            pt = event.position().toPoint()
+            if self.point_mode:
+                phys_x = self.monitor["left"] + int(round(pt.x() * self._dpr))
+                phys_y = self.monitor["top"] + int(round(pt.y() * self._dpr))
+                self.on_done({"left": phys_x, "top": phys_y, "width": 1, "height": 1})
+                return
             self._dragging = True
-            self._start = event.position().toPoint()
+            self._start = pt
             self._end = self._start
             self.update()
 
@@ -956,7 +964,8 @@ class ScreenSnipper(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(self.rect(), QColor(6, 8, 18, 120))
 
-        hint = f"{self.title_text}  (Kéo chuột để chọn, nhấn ESC để hủy)"
+        action_hint = "Click chuột trái vào đúng điểm" if self.point_mode else "Kéo chuột để chọn"
+        hint = f"{self.title_text}  ({action_hint}, nhấn ESC để hủy)"
         font = QFont("Segoe UI", 13, QFont.Weight.Bold)
         p.setFont(font)
         fm = p.fontMetrics()

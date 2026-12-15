@@ -437,8 +437,8 @@ class ChatCayTurnWorker(BaseTurnWorker):
             x0, y0 = max_loc
             bg_ok = max_bg_mean is None or float(screen_gray[y0 : y0 + th, x0 : x0 + tw].mean()) <= max_bg_mean
             base_score = float(max_val) if bg_ok else 0.0
-            # Fast-path: đã khớp cao ở tỉ lệ 1.0x -> trả kết quả ngay (~2ms); nếu xấp xỉ ngưỡng ở Windowed -> tự bù ±7%
-            if base_score >= fast_accept or (not multi_scale and not (0.42 <= base_score < 0.68)):
+            # Fast-path: đã khớp cao ở tỉ lệ 1.0x -> trả kết quả ngay (~2ms); nếu chưa đạt ngưỡng -> tự dò cả tỉ lệ DPI 125%/150%/80%
+            if base_score >= fast_accept or (not multi_scale and base_score >= 0.68):
                 return base_score, x0 + tw // 2, y0 + th // 2
         elif not multi_scale:
             return 0.0, 0, 0
@@ -448,7 +448,11 @@ class ChatCayTurnWorker(BaseTurnWorker):
         best = base_score
         best_cx = x0 + tw // 2 if base_score > 0 else 0
         best_cy = y0 + th // 2 if base_score > 0 else 0
-        probe_scales = (0.75, 0.85, 0.93, 1.07, 1.15, 1.30) if multi_scale else (0.93, 1.07)
+        probe_scales = (
+            (0.75, 0.80, 0.85, 0.93, 1.07, 1.15, 1.25, 1.35, 1.50)
+            if multi_scale
+            else (0.80, 0.93, 1.07, 1.25, 1.50)
+        )
         for scale in probe_scales:
             nw, nh = int(round(tw * scale)), int(round(th * scale))
             if nw < 10 or nh < 10 or nh > sh or nw > sw:
@@ -702,8 +706,8 @@ class ChatCayTurnWorker(BaseTurnWorker):
         self._drop_test_requested.clear()
 
     def get_roi_e(self, full_screen: dict, sct=None) -> dict:
-        """Lấy đúng vùng quét [E] người dùng đã chọn, hoặc tự động co giãn bên phải cửa sổ FiveM."""
-        valid_custom = validate_custom_region(self.cfg.get("region"), sct)
+        """Lấy đúng vùng quét [E] người dùng đã chọn trên màn hiện tại, hoặc tự động co giãn bên phải cửa sổ FiveM."""
+        valid_custom = validate_custom_region(self.cfg.get("region"), sct, active_vp=full_screen)
         if valid_custom is not None:
             return valid_custom
         w, h = full_screen["width"], full_screen["height"]

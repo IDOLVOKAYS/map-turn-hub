@@ -136,6 +136,20 @@ def poll_hotkey_capture() -> tuple[str, int, str]:
     return "none", 0, ""
 
 
+def set_window_exclude_from_capture(hwnd: int, exclude: bool = True) -> bool:
+    """Ẩn cửa sổ khỏi ảnh chụp MSS/BitBlt (chỉ bật trên Windows 10 2004+ build >= 19041 để tránh bị đen khung trên Win cũ)."""
+    if not hwnd:
+        return False
+    try:
+        import sys as _sys
+        if _sys.getwindowsversion().build < 19041:
+            return False
+        # WDA_EXCLUDEFROMCAPTURE = 0x00000011, WDA_NONE = 0x00000000
+        return bool(user32.SetWindowDisplayAffinity(int(hwnd), 0x00000011 if exclude else 0x00000000))
+    except Exception:
+        return False
+
+
 def make_window_clickthrough(hwnd: int, exclude_from_capture: bool = True) -> None:
     """Biến cửa sổ Mini HUD thành lớp phủ trong suốt xuyên chuột 100%, không cướp focus và tàng hình với MSS."""
     if not hwnd:
@@ -153,8 +167,7 @@ def make_window_clickthrough(hwnd: int, exclude_from_capture: bool = True) -> No
             cur_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         )
         if exclude_from_capture:
-            # WDA_EXCLUDEFROMCAPTURE = 0x00000011 (Windows 10 2004+ / Windows 11): MSS không chụp dính HUD!
-            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+            set_window_exclude_from_capture(hwnd, True)
     except Exception:
         pass
 
@@ -205,6 +218,79 @@ _LAST_GRC_TIME = 0.0
 _LAST_GRC_HWND = 0
 _LAST_GRC_TITLE = ""
 _VP_CACHE: dict[tuple, tuple[float, dict]] = {}
+_GLOBAL_MONITOR_IDX: int = 0  # 0 = Tự động (bám theo cửa sổ FiveM), 1..N = Ép cứng Màn 1..N
+_LAST_DISPLAY_TOPOLOGY: tuple[int, ...] = ()
+_CACHED_MONITORS_FALLBACK: list[dict] = []
+
+
+def _current_display_topology() -> tuple[int, ...]:
+    """Đọc nhanh cấu hình màn hình từ bảng RAM của user32 (<0.001ms) để phát hiện cắm/rút/đổi màn nóng."""
+    return (
+        int(user32.GetSystemMetrics(76)),  # SM_XVIRTUALSCREEN
+        int(user32.GetSystemMetrics(77)),  # SM_YVIRTUALSCREEN
+        int(user32.GetSystemMetrics(78)),  # SM_CXVIRTUALSCREEN
+        int(user32.GetSystemMetrics(79)),  # SM_CYVIRTUALSCREEN
+        int(user32.GetSystemMetrics(80)),  # SM_CMONITORS
+        int(user32.GetSystemMetrics(0)),   # SM_CXSCREEN
+        int(user32.GetSystemMetrics(1)),   # SM_CYSCREEN
+    )
+
+
+def ensure_fresh_monitors(sct=None, force: bool = False) -> list[dict]:
+    """
+    Đảm bảo danh sách màn hình của MSS luôn mới nhất khi người dùng cắm thêm màn, rút màn,
+    đổi độ phân giải hoặc bấm Win+P chuyển màn hình mà không cần khởi động lại Hub!
+    """
+    global _LAST_DISPLAY_TOPOLOGY, _CACHED_MONITORS_FALLBACK, _LAST_GRC_TIME, _LAST_ENUM_TIME
+    topo = _current_display_topology()
+    changed = force or (topo != _LAST_DISPLAY_TOPOLOGY)
+    if changed:
+        _LAST_DISPLAY_TOPOLOGY = topo
+        _VP_CACHE.clear()
+        _LAST_GRC_TIME = 0.0
+        _LAST_ENUM_TIME = 0.0
+
+    if sct is not None:
+        if changed and hasattr(sct, "_monitors"):
+            try:
+                sct._monitors.clear()
+            except Exception:
+                pass
+        mons = [dict(m) for m in sct.monitors[1:]] if len(sct.monitors) > 1 else []
+        if mons:
+            _CACHED_MONITORS_FALLBACK = mons
+        return mons
+
+    if changed or not _CACHED_MONITORS_FALLBACK:
+        try:
+            with create_mss() as tmp_sct:
+                _CACHED_MONITORS_FALLBACK = [dict(m) for m in tmp_sct.monitors[1:]] if len(tmp_sct.monitors) > 1 else []
+        except Exception:
+            pass
+    return list(_CACHED_MONITORS_FALLBACK)
+
+
+def list_all_monitors(sct=None, force_refresh: bool = False) -> list[tuple[int, dict, bool]]:
+    """Trả về danh sách [(mon_idx_1based, mon_dict, is_primary), ...] luôn cập nhật mới nhất."""
+    mons = ensure_fresh_monitors(sct, force=force_refresh)
+    result: list[tuple[int, dict, bool]] = []
+    for idx, m in enumerate(mons, start=1):
+        is_pri = bool(m.get("is_primary")) or (int(m.get("left", 0)) == 0 and int(m.get("top", 0)) == 0)
+        result.append((idx, dict(m), is_pri))
+    return result
+
+
+def set_global_monitor_idx(mon_idx: int) -> None:
+    """Thiết lập màn hình mục tiêu dùng chung cho toàn bộ Hub (0 = Tự động theo FiveM, 1..N = Màn cụ thể)."""
+    global _GLOBAL_MONITOR_IDX
+    new_val = max(0, int(mon_idx or 0))
+    if new_val != _GLOBAL_MONITOR_IDX:
+        _GLOBAL_MONITOR_IDX = new_val
+        _VP_CACHE.clear()
+
+
+def get_global_monitor_idx() -> int:
+    return _GLOBAL_MONITOR_IDX
 
 
 def find_fivem_window() -> tuple[Optional[int], str]:
@@ -317,12 +403,19 @@ def resolve_fivem_viewport(
 ) -> dict:
     """
     Bộ định vị & Auto-Scale cửa sổ FiveM dùng chung cho TẤT CẢ 8 turn:
+    - Tự phát hiện cắm/rút/đổi màn hình nóng (<0.001ms) và xóa cache MSS cũ ngay lập tức.
+    - Hỗ trợ chọn màn hình toàn cục (_GLOBAL_MONITOR_IDX) hoặc từng turn (monitor_idx).
     - Có bộ đệm TTL 45ms giúp các vòng quét tốc độ cao (300-1000Hz) đạt 0% CPU overhead mà vẫn bám cửa sổ tức thì.
-    - Tự động bắt khung vẽ thực tế (Client Area) của cửa sổ FiveM trên mọi độ phân giải & màn hình.
     """
+    topo = _current_display_topology()
+    if topo != _LAST_DISPLAY_TOPOLOGY:
+        ensure_fresh_monitors(sct, force=True)
+
+    eff_idx = int(monitor_idx) if int(monitor_idx or 0) > 0 else _GLOBAL_MONITOR_IDX
     now_vp = time.perf_counter()
     c_key = (
-        int(monitor_idx or 0),
+        eff_idx,
+        topo,
         (
             int(custom_region["left"]),
             int(custom_region["top"]),
@@ -337,11 +430,26 @@ def resolve_fivem_viewport(
     if cached_entry is not None and (now_vp - cached_entry[0]) < 0.045:
         return cached_entry[1]
 
-    vp = _resolve_fivem_viewport_uncached(sct, monitor_idx, custom_region)
+    vp = _resolve_fivem_viewport_uncached(sct, eff_idx, custom_region)
     if len(_VP_CACHE) > 24:
         _VP_CACHE.clear()
     _VP_CACHE[c_key] = (now_vp, vp)
     return vp
+
+
+def get_monitor_dpi_scale(px: int, py: int) -> float:
+    """Đọc tỉ lệ DPI thực của màn hình chứa điểm (px, py) (VD: 1.0 cho 100%, 1.25 cho màn Laptop 125%, 1.5 cho 150%)."""
+    try:
+        pt = wintypes.POINT(int(px), int(py))
+        hmon = user32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST = 2
+        if hmon:
+            dpi_x = ctypes.c_uint(96)
+            dpi_y = ctypes.c_uint(96)
+            if ctypes.windll.shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
+                return round(max(1.0, min(2.5, float(dpi_x.value) / 96.0)), 3)
+    except Exception:
+        pass
+    return 1.0
 
 
 def _resolve_fivem_viewport_uncached(
@@ -349,8 +457,16 @@ def _resolve_fivem_viewport_uncached(
     monitor_idx: int = 0,
     custom_region: Optional[dict] = None,
 ) -> dict:
-    mons = sct.monitors[1:] if (sct is not None and len(sct.monitors) > 1) else []
-    virt = sct.monitors[0] if (sct is not None and len(sct.monitors) > 0) else None
+    mons = ensure_fresh_monitors(sct, force=False)
+    virt = None
+    if sct is not None and len(sct.monitors) > 0:
+        virt = sct.monitors[0]
+    elif mons:
+        vx1 = min(m["left"] for m in mons)
+        vy1 = min(m["top"] for m in mons)
+        vx2 = max(m["left"] + m["width"] for m in mons)
+        vy2 = max(m["top"] + m["height"] for m in mons)
+        virt = {"left": vx1, "top": vy1, "width": vx2 - vx1, "height": vy2 - vy1}
 
     hwnd, title = find_fivem_window()
     crect = get_client_screen_rect(hwnd)
@@ -372,96 +488,63 @@ def _resolve_fivem_viewport_uncached(
                 return i
         return 1
 
-    # 1) Nếu người dùng đã kéo chọn vùng quét thủ công hợp lệ trên 1 màn hình cụ thể
-    if custom_region and custom_region.get("width", 0) >= 15 and custom_region.get("height", 0) >= 15:
-        rcx = int(custom_region["left"] + custom_region["width"] // 2)
-        rcy = int(custom_region["top"] + custom_region["height"] // 2)
-        # Nếu cửa sổ FiveM cũng đang chứa tâm vùng chọn này -> lấy chuẩn khung cửa sổ FiveM!
-        if crect is not None:
-            gx, gy, gw, gh = crect
-            if gx <= rcx < gx + gw and gy <= rcy < gy + gh:
-                gx, gy, gw, gh = _clamp_to_virt(gx, gy, gw, gh)
-                m_idx = _mon_index_for_point(gx + gw // 2, gy + gh // 2)
-                return {
-                    "left": gx, "top": gy, "width": gw, "height": gh,
-                    "hwnd": hwnd, "title": title, "mon_idx": m_idx,
-                    "sx": gw / 1920.0, "sy": gh / 1080.0,
-                    "ui_scale": max(0.45, min(2.5, gh / 1080.0)),
-                }
-        for i, m in enumerate(mons, start=1):
-            if m["left"] <= rcx < m["left"] + m["width"] and m["top"] <= rcy < m["top"] + m["height"]:
-                mw, mh = int(m["width"]), int(m["height"])
-                return {
-                    "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
-                    "hwnd": hwnd, "title": title, "mon_idx": i,
-                    "sx": mw / 1920.0, "sy": mh / 1080.0,
-                    "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
-                }
+    def _make_vp(l: int, t: int, w: int, h: int, m_idx: int, hw: Optional[int], tt: str) -> dict:
+        dpr = get_monitor_dpi_scale(int(l) + int(w) // 2, int(t) + int(h) // 2)
+        return {
+            "left": int(l),
+            "top": int(t),
+            "width": int(w),
+            "height": int(h),
+            "hwnd": hw,
+            "title": tt,
+            "mon_idx": int(m_idx),
+            "mon_count": max(1, len(mons)),
+            "dpr": dpr,
+            "sx": w / 1920.0,
+            "sy": h / 1080.0,
+            "ui_scale": max(0.45, min(2.5, h / 1080.0)),
+        }
 
-    # 2) Nếu người dùng ép cứng Màn hình 1..N trên combobox
+    # 1) Nếu người dùng ÉP CỨNG Màn hình 1..N (khi đổi sang màn phụ / stream / Parsec / nhiều màn)
     idx = int(monitor_idx or 0)
     if 1 <= idx <= len(mons):
         m = mons[idx - 1]
-        # Nếu cửa sổ FiveM đang nằm ngay trên màn hình này (ví dụ chế độ Windowed 1280x720) -> bám sát khung FiveM!
+        # Nếu cửa sổ FiveM cũng đang nằm trên đúng màn hình này (ví dụ Windowed 1280x720) -> lấy sát khung FiveM!
         if crect is not None:
             gx, gy, gw, gh = crect
             gcx, gcy = gx + gw // 2, gy + gh // 2
             if m["left"] <= gcx < m["left"] + m["width"] and m["top"] <= gcy < m["top"] + m["height"]:
                 gx, gy, gw, gh = _clamp_to_virt(gx, gy, gw, gh)
-                return {
-                    "left": gx, "top": gy, "width": gw, "height": gh,
-                    "hwnd": hwnd, "title": title, "mon_idx": idx,
-                    "sx": gw / 1920.0, "sy": gh / 1080.0,
-                    "ui_scale": max(0.45, min(2.5, gh / 1080.0)),
-                }
-        mw, mh = int(m["width"]), int(m["height"])
-        return {
-            "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
-            "hwnd": hwnd, "title": title, "mon_idx": idx,
-            "sx": mw / 1920.0, "sy": mh / 1080.0,
-            "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
-        }
+                return _make_vp(gx, gy, gw, gh, idx, hwnd, title)
+        return _make_vp(m["left"], m["top"], m["width"], m["height"], idx, hwnd, title)
 
-    # 3) Chế độ Tự động (mặc định): bám thẳng vào khung cửa sổ FiveM thực tế trên bất kỳ màn hình nào!
+    # 2) Chế độ Tự động (monitor_idx == 0): LUÔN ưu tiên bám theo cửa sổ FiveM thực tế dù kéo sang bất kỳ màn nào!
+    #    (Khắc phục triệt để lỗi vùng chọn cũ ở Màn 1 giữ chân tool không chịu nhảy theo FiveM sang Màn 2)
     if crect is not None:
         gx, gy, gw, gh = _clamp_to_virt(*crect)
         m_idx = _mon_index_for_point(gx + gw // 2, gy + gh // 2)
-        return {
-            "left": gx, "top": gy, "width": gw, "height": gh,
-            "hwnd": hwnd, "title": title, "mon_idx": m_idx,
-            "sx": gw / 1920.0, "sy": gh / 1080.0,
-            "ui_scale": max(0.45, min(2.5, gh / 1080.0)),
-        }
+        return _make_vp(gx, gy, gw, gh, m_idx, hwnd, title)
+
+    # 3) Nếu chưa tìm thấy HWND FiveM nhưng có vùng chọn thủ công hợp lệ trên 1 màn hình cụ thể
+    if custom_region and custom_region.get("width", 0) >= 15 and custom_region.get("height", 0) >= 15:
+        rcx = int(custom_region["left"] + custom_region["width"] // 2)
+        rcy = int(custom_region["top"] + custom_region["height"] // 2)
+        for i, m in enumerate(mons, start=1):
+            if m["left"] <= rcx < m["left"] + m["width"] and m["top"] <= rcy < m["top"] + m["height"]:
+                return _make_vp(m["left"], m["top"], m["width"], m["height"], i, None, "")
 
     # 4) Khi chưa mở FiveM: lấy màn hình chính (Primary Monitor)
     for i, m in enumerate(mons, start=1):
         if m.get("is_primary") or (m["left"] == 0 and m["top"] == 0):
-            mw, mh = int(m["width"]), int(m["height"])
-            return {
-                "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
-                "hwnd": None, "title": "", "mon_idx": i,
-                "sx": mw / 1920.0, "sy": mh / 1080.0,
-                "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
-            }
+            return _make_vp(m["left"], m["top"], m["width"], m["height"], i, None, "")
 
     if mons:
         m = mons[0]
-        mw, mh = int(m["width"]), int(m["height"])
-        return {
-            "left": int(m["left"]), "top": int(m["top"]), "width": mw, "height": mh,
-            "hwnd": None, "title": "", "mon_idx": 1,
-            "sx": mw / 1920.0, "sy": mh / 1080.0,
-            "ui_scale": max(0.45, min(2.5, mh / 1080.0)),
-        }
+        return _make_vp(m["left"], m["top"], m["width"], m["height"], 1, None, "")
 
     pw = max(640, int(user32.GetSystemMetrics(0)))
     ph = max(480, int(user32.GetSystemMetrics(1)))
-    return {
-        "left": 0, "top": 0, "width": pw, "height": ph,
-        "hwnd": None, "title": "", "mon_idx": 1,
-        "sx": pw / 1920.0, "sy": ph / 1080.0,
-        "ui_scale": max(0.45, min(2.5, ph / 1080.0)),
-    }
+    return _make_vp(0, 0, pw, ph, 1, None, "")
 
 
 def scale_point_1080(vp: dict, x_1080: float, y_1080: float) -> tuple[int, int]:
@@ -470,6 +553,44 @@ def scale_point_1080(vp: dict, x_1080: float, y_1080: float) -> tuple[int, int]:
         int(vp["left"] + round(x_1080 * vp["sx"])),
         int(vp["top"] + round(y_1080 * vp["sy"])),
     )
+
+
+def scale_nui_point_1080(vp: dict, x_1080: float, y_1080: float) -> tuple[int, int]:
+    """
+    Quy đổi điểm UI trung tâm NUI/CEF (Câu Cá Confirm, Hồ nước...) chuẩn xác trên MỌI tỷ lệ màn hình:
+    - Màn 16:9 (720p, 900p, 1080p, 2K, 4K): khớp 100% như scale_point_1080.
+    - Màn Ultrawide 21:9 / 32:9 (2560x1080, 3440x1440): giữ khung 16:9 căn giữa theo chiều cao (không bị kéo dạt ra mép).
+    - Màn Laptop 16:10 / 4:3 (1920x1200, 2560x1600, 1280x1024): giữ khung 16:9 căn giữa theo chiều ngang.
+    """
+    vw = max(1, int(vp["width"]))
+    vh = max(1, int(vp["height"]))
+    aspect = vw / float(vh)
+    if aspect > 1.85:
+        s = vh / 1080.0
+        cx = vp["left"] + vw * 0.5 + (x_1080 - 960.0) * s
+        cy = vp["top"] + y_1080 * s
+        return int(round(cx)), int(round(cy))
+    if aspect < 1.70:
+        s = vw / 1920.0
+        cx = vp["left"] + x_1080 * s
+        cy = vp["top"] + vh * 0.5 + (y_1080 - 540.0) * s
+        return int(round(cx)), int(round(cy))
+    return scale_point_1080(vp, x_1080, y_1080)
+
+
+def scale_nui_rect_1080(
+    vp: dict, left_1080: float, top_1080: float, right_1080: float, bottom_1080: float
+) -> dict:
+    """Quy đổi vùng chữ nhật NUI gốc 1920x1080 chuẩn cho cả màn 16:9, Laptop 16:10 và Ultrawide 21:9."""
+    x1, y1 = scale_nui_point_1080(vp, left_1080, top_1080)
+    x2, y2 = scale_nui_point_1080(vp, right_1080, bottom_1080)
+    vx1, vy1 = vp["left"], vp["top"]
+    vx2, vy2 = vx1 + vp["width"], vy1 + vp["height"]
+    cl = max(vx1, min(vx2 - 16, x1))
+    ct = max(vy1, min(vy2 - 16, y1))
+    cw = max(16, min(vx2 - cl, x2 - cl))
+    ch = max(16, min(vy2 - ct, y2 - ct))
+    return {"left": cl, "top": ct, "width": cw, "height": ch}
 
 
 def scale_rect_1080(
@@ -487,23 +608,40 @@ def scale_rect_1080(
     return {"left": cl, "top": ct, "width": cw, "height": ch}
 
 
-def validate_custom_region(custom_reg: Optional[dict], sct=None) -> Optional[dict]:
-    """Đảm bảo vùng custom người dùng lưu vẫn nằm trong màn hình hiện tại (tránh lỗi khi rút màn phụ / sang máy khác)."""
+def validate_custom_region(
+    custom_reg: Optional[dict],
+    sct=None,
+    active_vp: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    Đảm bảo vùng custom người dùng lưu vẫn nằm trong màn hình đang chơi hiện tại:
+    - Tránh lỗi khi rút màn phụ / sang máy khác.
+    - Nếu truyền active_vp: tự động bỏ qua vùng custom cũ nằm ở màn hình khác khi người chơi đã dời FiveM sang màn mới!
+    """
     if not custom_reg or custom_reg.get("width", 0) < 15 or custom_reg.get("height", 0) < 15:
         return None
+    rl, rt = int(custom_reg["left"]), int(custom_reg["top"])
+    rw, rh = int(custom_reg["width"]), int(custom_reg["height"])
     if sct is not None and len(sct.monitors) > 0:
+        ensure_fresh_monitors(sct, force=False)
         v = sct.monitors[0]
         vx1, vy1 = v["left"], v["top"]
         vx2, vy2 = vx1 + v["width"], vy1 + v["height"]
-        rl, rt = int(custom_reg["left"]), int(custom_reg["top"])
-        rw, rh = int(custom_reg["width"]), int(custom_reg["height"])
         if rl < vx1 or rt < vy1 or (rl + rw) > vx2 or (rt + rh) > vy2:
             return None
+    if active_vp is not None:
+        rcx = rl + rw // 2
+        rcy = rt + rh // 2
+        ax1, ay1 = int(active_vp["left"]), int(active_vp["top"])
+        ax2, ay2 = ax1 + int(active_vp["width"]), ay1 + int(active_vp["height"])
+        # Tâm vùng custom phải nằm bên trong màn hình/cửa sổ FiveM đang hoạt động (cho phép biên sai số 24px)
+        if not (ax1 - 24 <= rcx <= ax2 + 24 and ay1 - 24 <= rcy <= ay2 + 24):
+            return None
     return {
-        "left": int(custom_reg["left"]),
-        "top": int(custom_reg["top"]),
-        "width": int(custom_reg["width"]),
-        "height": int(custom_reg["height"]),
+        "left": rl,
+        "top": rt,
+        "width": rw,
+        "height": rh,
     }
 
 

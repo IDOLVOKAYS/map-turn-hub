@@ -22,8 +22,8 @@ from .win32_utils import (
     hardware_move_abs,
     resolve_fivem_viewport,
     restore_user_context,
-    scale_point_1080,
-    scale_rect_1080,
+    scale_nui_point_1080,
+    scale_nui_rect_1080,
     user32,
     validate_custom_region,
 )
@@ -92,10 +92,10 @@ def find_target_fish(
     lake_cy = roi_height / 2.0
     max_radius_from_lake_center = min(roi_width, roi_height) * 0.42
 
-    # Co giãn kích thước vòng tròn ngắm theo tỷ lệ chiều cao hồ (gốc 1080p: 5.0..14.0px, diện tích > 45)
-    min_r = max(2.8, 5.0 * scale)
-    max_r = max(8.0, 14.0 * scale)
-    min_area = max(14.0, 45.0 * (scale ** 2))
+    # Co giãn kích thước vòng tròn ngắm theo tỷ lệ chiều cao hồ & bù DPI màn Laptop 125%/150% (gốc 1080p: 5.0..18.0px)
+    min_r = max(2.8, 4.5 * scale)
+    max_r = max(10.0, 18.0 * scale)
+    min_area = max(14.0, 42.0 * (scale ** 2))
 
     for cnt in cnts:
         (center_x, center_y), radius = cv2.minEnclosingCircle(cnt)
@@ -149,12 +149,17 @@ class CauCaTurnWorker(BaseTurnWorker):
         on_status: Callable[[str, str, str], None],
     ):
         super().__init__(on_log, on_status)
+        self.monitor_idx = 0         # 0 = Tự động theo FiveM / Màn chung, 1..N = Ép cứng Màn 1..N
         self.confirm_x = self.BASE_CONFIRM_X
         self.confirm_y = self.BASE_CONFIRM_Y
         self.custom_confirm = False  # False = Tự động nhân tỷ lệ theo cửa sổ FiveM
+        self.confirm_rel: Optional[tuple[float, float]] = None
+        self.confirm_vp_rect: Optional[tuple[int, int, int, int]] = None
 
         self.roi_left, self.roi_top, self.roi_right, self.roi_bottom = self.BASE_ROI
         self.custom_roi = False      # False = Tự động nhân tỷ lệ vùng hồ theo cửa sổ FiveM
+        self.roi_rel: Optional[tuple[float, float, float, float]] = None
+        self.roi_vp_rect: Optional[tuple[int, int, int, int]] = None
 
         self.wait_after_4 = 1.0
         self.wait_after_confirm = 1.0
@@ -165,31 +170,92 @@ class CauCaTurnWorker(BaseTurnWorker):
         self.cycle_count = 0
         self.caught_count = 0
 
+    def set_custom_confirm(self, x: int, y: int, vp: Optional[dict] = None) -> None:
+        self.confirm_x = int(x)
+        self.confirm_y = int(y)
+        self.custom_confirm = True
+        if vp and vp.get("width", 0) > 100 and vp.get("height", 0) > 100:
+            vx, vy, vw, vh = int(vp["left"]), int(vp["top"]), int(vp["width"]), int(vp["height"])
+            if vx - 24 <= self.confirm_x <= vx + vw + 24 and vy - 24 <= self.confirm_y <= vy + vh + 24:
+                self.confirm_vp_rect = (vx, vy, vw, vh)
+                self.confirm_rel = (
+                    max(0.0, min(1.0, (self.confirm_x - vx) / float(vw))),
+                    max(0.0, min(1.0, (self.confirm_y - vy) / float(vh))),
+                )
+
+    def set_custom_roi(
+        self, left: int, top: int, right: int, bottom: int, vp: Optional[dict] = None
+    ) -> None:
+        self.roi_left = int(left)
+        self.roi_top = int(top)
+        self.roi_right = int(right)
+        self.roi_bottom = int(bottom)
+        self.custom_roi = True
+        if vp and vp.get("width", 0) > 100 and vp.get("height", 0) > 100:
+            vx, vy, vw, vh = int(vp["left"]), int(vp["top"]), int(vp["width"]), int(vp["height"])
+            rcx = (self.roi_left + self.roi_right) // 2
+            rcy = (self.roi_top + self.roi_bottom) // 2
+            if vx - 24 <= rcx <= vx + vw + 24 and vy - 24 <= rcy <= vy + vh + 24:
+                self.roi_vp_rect = (vx, vy, vw, vh)
+                self.roi_rel = (
+                    max(0.0, min(0.98, (self.roi_left - vx) / float(vw))),
+                    max(0.0, min(0.98, (self.roi_top - vy) / float(vh))),
+                    max(0.02, min(1.0, (self.roi_right - vx) / float(vw))),
+                    max(0.02, min(1.0, (self.roi_bottom - vy) / float(vh))),
+                )
+
+    def reset_to_auto(self) -> None:
+        self.confirm_x, self.confirm_y = self.BASE_CONFIRM_X, self.BASE_CONFIRM_Y
+        self.custom_confirm = False
+        self.confirm_rel = None
+        self.confirm_vp_rect = None
+        self.roi_left, self.roi_top, self.roi_right, self.roi_bottom = self.BASE_ROI
+        self.custom_roi = False
+        self.roi_rel = None
+        self.roi_vp_rect = None
+
     def resolve_targets(self, sct) -> tuple[Optional[int], tuple[int, int], dict, float, dict]:
-        """Trả về (hwnd, (cx, cy), roi_dict, fish_scale, viewport) đã tự động co giãn theo cửa sổ FiveM."""
-        vp = resolve_fivem_viewport(sct)
+        """
+        Trả về (hwnd, (cx, cy), roi_dict, fish_scale, viewport) tự động thích ứng ĐA MÀN HÌNH & ĐA ĐỘ PHÂN GIẢI:
+        - Nếu đổi sang màn hình khác, tự động chiếu tỷ lệ tương đối hoặc dùng Auto-Scale NUI cho màn hình mới
+          (không bao giờ bị kẹt click ở màn hình cũ!).
+        """
+        vp = resolve_fivem_viewport(sct, monitor_idx=self.monitor_idx)
         hwnd = vp["hwnd"]
+        vx, vy, vw, vh = int(vp["left"]), int(vp["top"]), int(vp["width"]), int(vp["height"])
+        cur_vp_rect = (vx, vy, vw, vh)
 
+        # 1) Giải tọa độ nút CONFIRM
+        cx, cy = scale_nui_point_1080(vp, self.BASE_CONFIRM_X, self.BASE_CONFIRM_Y)
         if self.custom_confirm:
-            cx, cy = int(self.confirm_x), int(self.confirm_y)
-        else:
-            cx, cy = scale_point_1080(vp, self.confirm_x, self.confirm_y)
+            pt_in_vp = (vx - 20 <= self.confirm_x <= vx + vw + 20) and (vy - 20 <= self.confirm_y <= vy + vh + 20)
+            same_vp = self.confirm_vp_rect is None or self.confirm_vp_rect == cur_vp_rect
+            if pt_in_vp and same_vp:
+                cx, cy = int(self.confirm_x), int(self.confirm_y)
+            elif self.confirm_rel is not None and len(self.confirm_rel) == 2:
+                cx = int(round(vx + float(self.confirm_rel[0]) * vw))
+                cy = int(round(vy + float(self.confirm_rel[1]) * vh))
 
-        raw_custom = (
-            {
+        # 2) Giải vùng hồ nước (ROI)
+        roi_monitor = scale_nui_rect_1080(vp, *self.BASE_ROI)
+        if self.custom_roi:
+            raw_custom = {
                 "left": self.roi_left,
                 "top": self.roi_top,
                 "width": max(20, self.roi_right - self.roi_left),
                 "height": max(20, self.roi_bottom - self.roi_top),
             }
-            if self.custom_roi
-            else None
-        )
-        valid_custom = validate_custom_region(raw_custom, sct)
-        if valid_custom is not None:
-            roi_monitor = valid_custom
-        else:
-            roi_monitor = scale_rect_1080(vp, *self.BASE_ROI)
+            same_roi_vp = self.roi_vp_rect is None or self.roi_vp_rect == cur_vp_rect
+            valid_custom = validate_custom_region(raw_custom, sct, active_vp=vp) if same_roi_vp else None
+            if valid_custom is not None:
+                roi_monitor = valid_custom
+            elif self.roi_rel is not None and len(self.roi_rel) == 4:
+                rl, rt, rr, rb = [float(v) for v in self.roi_rel]
+                x1 = max(vx, min(vx + vw - 20, int(round(vx + rl * vw))))
+                y1 = max(vy, min(vy + vh - 20, int(round(vy + rt * vh))))
+                x2 = max(x1 + 20, min(vx + vw, int(round(vx + rr * vw))))
+                y2 = max(y1 + 20, min(vy + vh, int(round(vy + rb * vh))))
+                roi_monitor = {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
 
         fish_scale = max(0.5, min(2.4, roi_monitor["height"] / 293.0))
         return hwnd, (cx, cy), roi_monitor, fish_scale, vp
@@ -246,6 +312,7 @@ class CauCaTurnWorker(BaseTurnWorker):
 
         completed = False
         while not self.stop_event.is_set():
+            target_hwnd, _, roi_monitor, fish_scale, _ = self.resolve_targets(sct)
             frame = grab_bgr(sct, roi_monitor)
             if frame is None:
                 self.stop_event.wait(0.05)

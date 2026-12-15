@@ -24,6 +24,13 @@ MEAL_PROGRESS_POLL_SECONDS = 0.25
 MEAL_HUD_SETTLE_SECONDS = 1.0
 MEAL_PROGRESS_REGION = (1050, 955, 1230, 1025)
 DEFAULT_MEAL_HUD_REGION = (77, 822, 193, 853)
+# Hỗ trợ tự động cả vị trí HUD trên Minimap lẫn sát đáy màn hình (100% DPI & màn Laptop 125%/150% DPI)
+FALLBACK_MEAL_HUD_REGIONS: tuple[tuple[float, float, float, float], ...] = (
+    DEFAULT_MEAL_HUD_REGION,
+    (77, 1026, 193, 1057),
+    (96, 1027, 241, 1066),
+    (96, 770, 241, 809),
+)
 MealHudRegion = tuple[float, float, float, float]
 MealReading = tuple[int | None, int | None]
 _OCR_DIGITS = str.maketrans({"O": "0", "I": "1"})
@@ -160,7 +167,15 @@ def _counter_patches(
         return []
 
     left, top, right, bottom = region
-    hud = cv2.resize(hud, (max(1, round(right - left)), max(1, round(bottom - top))), interpolation=cv2.INTER_CUBIC)
+    # Chuẩn hóa chiều cao HUD về ~31px (tỉ lệ 1.0x gốc) để cả màn 100% lẫn màn Laptop 125%/150% đều đọc thẳng <0.5ms!
+    raw_w = max(1.0, float(right - left))
+    raw_h = max(1.0, float(bottom - top))
+    norm_scale = 31.0 / raw_h if 35.0 <= raw_h <= 52.0 and 130.0 <= raw_w <= 200.0 else 1.0
+    hud = cv2.resize(
+        hud,
+        (max(1, round(raw_w * norm_scale)), max(1, round(raw_h * norm_scale))),
+        interpolation=cv2.INTER_AREA if norm_scale < 1.0 else cv2.INTER_CUBIC,
+    )
     hsv = cv2.cvtColor(hud, cv2.COLOR_BGR2HSV)
     food_icons = _hud_icons(hsv, (14, 90, 125), (45, 255, 255))
     water_icons = _hud_icons(hsv, (78, 90, 125), (114, 255, 255))
@@ -339,8 +354,15 @@ def read_food_water(
         return values[0], values[1]
 
     fallback = []
-    if allow_default and region != DEFAULT_MEAL_HUD_REGION:
-        fallback = _counter_patches(frame, DEFAULT_MEAL_HUD_REGION)
+    if allow_default:
+        for cand_reg in FALLBACK_MEAL_HUD_REGIONS:
+            if cand_reg == region:
+                continue
+            cand_patches = _counter_patches(frame, cand_reg)
+            if cand_patches:
+                fallback = cand_patches
+                if all(_match_hud_number(p) is not None for p in cand_patches):
+                    break
     counters = []
     for idx, value in enumerate(values):
         if value is not None:

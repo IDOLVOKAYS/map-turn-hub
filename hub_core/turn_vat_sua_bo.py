@@ -16,6 +16,7 @@ from .win32_utils import (
     BaseTurnWorker,
     create_mss,
     find_fivem_window,
+    list_all_monitors,
     resolve_fivem_viewport,
     user32,
     validate_custom_region,
@@ -94,14 +95,8 @@ def is_safe_to_press_key(hub_hwnd: int = 0) -> tuple[bool, bool]:
     return True, False
 
 
-def list_monitors() -> list[tuple[int, dict, bool]]:
-    result = []
-    with create_mss() as sct:
-        for idx in range(1, len(sct.monitors)):
-            m = dict(sct.monitors[idx])
-            is_primary = bool(m.get("is_primary")) or (m["left"] == 0 and m["top"] == 0)
-            result.append((idx, m, is_primary))
-    return result
+def list_monitors(force_refresh: bool = True) -> list[tuple[int, dict, bool]]:
+    return list_all_monitors(force_refresh=force_refresh)
 
 
 def get_vsb_monitor_and_index(sct, cfg: dict) -> tuple[int, dict]:
@@ -318,9 +313,15 @@ def detect_minigame(bgr: np.ndarray, screen_h: int = 1080) -> Optional[dict]:
             res = cv2.matchTemplate(gray, pt, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
             used_r = ratio
-            # Bù lệch tỉ lệ nhẹ khi chơi Windowed có thanh tiêu đề (VD 1920x1017 nhưng HUD game vẫn vẽ chuẩn 1.0x)
-            if 0.46 <= max_val < thr_p:
-                for alt_r in (round(ratio * 0.93, 3), round(ratio * 1.07, 3)):
+            # Bù lệch tỉ lệ khi chơi Windowed hoặc đổi sang màn phụ Laptop 125% / 150% DPI
+            if max_val < thr_p:
+                for alt_r in (
+                    round(ratio * 0.80, 3),
+                    round(ratio * 0.93, 3),
+                    round(ratio * 1.07, 3),
+                    round(ratio * 1.25, 3),
+                    round(ratio * 1.50, 3),
+                ):
                     pt_a = _scaled_press_tpl(tpl_p, alt_r)
                     pha, pwa = pt_a.shape
                     if gh >= pha + 16 and gw >= pwa + 16:
@@ -522,8 +523,8 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
         return None
 
     def get_roi_e(self, monitor: dict, sct=None) -> dict:
-        """Lấy vùng quét [E] người dùng đã chọn, hoặc tự động co giãn góc phải cửa sổ FiveM."""
-        valid_custom = validate_custom_region(self.cfg.get("region"), sct)
+        """Lấy vùng quét [E] người dùng đã chọn trên màn hiện tại, hoặc tự động co giãn góc phải cửa sổ FiveM."""
+        valid_custom = validate_custom_region(self.cfg.get("region"), sct, active_vp=monitor)
         if valid_custom is not None:
             return valid_custom
         w, h = monitor["width"], monitor["height"]
@@ -550,7 +551,7 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
         }
 
     def get_mg_region(self, monitor: dict, sct=None) -> dict:
-        valid_mg = validate_custom_region(self.cfg.get("minigame_region"), sct)
+        valid_mg = validate_custom_region(self.cfg.get("minigame_region"), sct, active_vp=monitor)
         if valid_mg is not None and valid_mg["width"] >= 40 and valid_mg["height"] >= 40:
             return valid_mg
         return self._default_mg_region(monitor)
@@ -578,10 +579,10 @@ class VatSuaBoTurnWorker(BaseTurnWorker):
 
         thr_cfg = float(self.cfg.get("threshold", 0.70))
         if use_ms and best < 0.78:
-            extra_scales: tuple[float, ...] = (0.75, 0.85, 0.93, 1.07, 1.15, 1.30)
-        elif 0.42 <= best < thr_cfg:
-            # Tự bù sai số tỉ lệ ±7% khi chơi Windowed mà không tốn CPU lúc bình thường
-            extra_scales = (0.93, 1.07)
+            extra_scales: tuple[float, ...] = (0.75, 0.80, 0.85, 0.93, 1.07, 1.15, 1.25, 1.35, 1.50)
+        elif best < thr_cfg:
+            # Tự bù tỉ lệ khi đổi qua lại giữa màn 100% DPI và màn phụ Laptop 125% / 150% DPI hoặc Windowed
+            extra_scales = (0.80, 0.93, 1.07, 1.25, 1.50)
         else:
             extra_scales = ()
 

@@ -478,23 +478,35 @@ def _match_qd_roi(
     ry1: float,
     rx2: float,
     ry2: float,
+    alt_scale: float = 0.0,
 ) -> tuple[float, int, int, int, int]:
-    """Trả về (score, top_left_x, top_left_y, center_x, center_y) trong tọa độ ảnh full_gray."""
+    """Trả về (score, top_left_x, top_left_y, center_x, center_y) trong tọa độ ảnh full_gray (tự thử cả DPI 100% & 125%/150%)."""
     gh, gw = full_gray.shape[:2]
     x1 = max(0, min(gw - 8, int(round(gw * rx1))))
     y1 = max(0, min(gh - 8, int(round(gh * ry1))))
     x2 = max(x1 + 8, min(gw, int(round(gw * rx2))))
     y2 = max(y1 + 8, min(gh, int(round(gh * ry2))))
     roi = full_gray[y1:y2, x1:x2]
-    st = _scaled_qd_tmpl(tmpl, scale)
-    th, tw = st.shape[:2]
-    if roi.shape[0] < th or roi.shape[1] < tw:
-        return 0.0, 0, 0, 0, 0
-    res = cv2.matchTemplate(roi, st, cv2.TM_CCOEFF_NORMED)
-    _, max_val, _, max_loc = cv2.minMaxLoc(res)
-    tlx = x1 + int(max_loc[0])
-    tly = y1 + int(max_loc[1])
-    return float(max_val), tlx, tly, tlx + tw // 2, tly + th // 2
+
+    candidates = [scale]
+    if alt_scale > 0.4 and abs(alt_scale - scale) > 0.06:
+        candidates.append(alt_scale)
+
+    best_out = (0.0, 0, 0, 0, 0)
+    for sc_try in candidates:
+        st = _scaled_qd_tmpl(tmpl, sc_try)
+        th, tw = st.shape[:2]
+        if roi.shape[0] < th or roi.shape[1] < tw:
+            continue
+        res = cv2.matchTemplate(roi, st, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if float(max_val) > best_out[0]:
+            tlx = x1 + int(max_loc[0])
+            tly = y1 + int(max_loc[1])
+            best_out = (float(max_val), tlx, tly, tlx + tw // 2, tly + th // 2)
+            if best_out[0] >= 0.88:
+                break
+    return best_out
 
 
 def _count_ready_guests(full_gray: np.ndarray, scale: float) -> int:
@@ -531,6 +543,7 @@ def inspect_queen_dance_screen(
     scale: float,
     target_players: int = 1,
     since_tao_phong_sec: float = 999.0,
+    mon_dpr: float = 1.0,
 ) -> Optional[dict]:
     """
     Phân tích màn hình sảnh Queen Dance hiện tại (Auto-Scale mọi độ phân giải) và trả về hành động tiếp theo:
@@ -546,16 +559,24 @@ def inspect_queen_dance_screen(
     """
     need_p = max(1, min(5, int(target_players)))
     gh, gw = full_gray.shape[:2]
+    alt_sc = round(scale * float(mon_dpr), 3) if float(mon_dpr) > 1.05 else 0.0
+    if alt_sc > 0.4:
+        _, _, _, _, _ = (0, 0, 0, 0, 0)
+        # Tự xác định scale thực tế mà CEF FiveM đang vẽ trên màn phụ (1.0x hay 1.25x/1.50x theo DPI màn hình)
+        s_base = _match_qd_roi(full_gray, _QD_BAT_DAU_TMPL, scale, 0.40, 0.14, 0.62, 0.36)[0]
+        s_alt = _match_qd_roi(full_gray, _QD_BAT_DAU_TMPL, alt_sc, 0.40, 0.14, 0.62, 0.36)[0]
+        if s_alt > s_base + 0.08 and s_alt >= 0.74:
+            alt_sc, scale = scale, alt_sc
 
     # 1. Đang ở trong PHÒNG CỦA TÔI (có nút BẮT ĐẦU)
-    sc_bd, _, _, bd_cx, bd_cy = _match_qd_roi(full_gray, _QD_BAT_DAU_TMPL, scale, 0.44, 0.17, 0.59, 0.32)
+    sc_bd, _, _, bd_cx, bd_cy = _match_qd_roi(full_gray, _QD_BAT_DAU_TMPL, scale, 0.40, 0.14, 0.62, 0.36, alt_sc)
     if sc_bd >= 0.78:
         # 1a. Kiểm tra thẻ 'BÀI HÁT ĐÃ CHỌN' bên trái đã là Anesthesia chưa
-        sc_anes_left, _, _, _, _ = _match_qd_roi(full_gray, _QD_ANES_CHOSEN_TMPL, scale, 0.28, 0.27, 0.50, 0.42)
+        sc_anes_left, _, _, _, _ = _match_qd_roi(full_gray, _QD_ANES_CHOSEN_TMPL, scale, 0.25, 0.24, 0.53, 0.45, alt_sc)
         is_anesthesia_selected = sc_anes_left >= 0.78
 
         # Định vị nhãn 'BÀI HÁT' ở cột phải (dò dọc toàn bộ cột phải phòng khi cột phải bị cuộn)
-        sc_bh, bh_tlx, bh_tly, _, _ = _match_qd_roi(full_gray, _QD_BAI_HAT_TMPL, scale, 0.65, 0.18, 0.84, 0.82)
+        sc_bh, bh_tlx, bh_tly, _, _ = _match_qd_roi(full_gray, _QD_BAI_HAT_TMPL, scale, 0.62, 0.15, 0.88, 0.85, alt_sc)
 
         if not is_anesthesia_selected:
             # Nếu cột phải bị cuộn xuống thấp làm khuất hoặc đẩy BÀI HÁT xuống quá nửa dưới -> cuộn cột phải lên trên đầu
@@ -637,17 +658,17 @@ def inspect_queen_dance_screen(
         }
 
     # 2. Đang ở DANH SÁCH PHÒNG (có nút TẠO PHÒNG)
-    sc_tp, _, _, tp_cx, tp_cy = _match_qd_roi(full_gray, _QD_TAO_PHONG_TMPL, scale, 0.65, 0.52, 0.86, 0.70)
+    sc_tp, _, _, tp_cx, tp_cy = _match_qd_roi(full_gray, _QD_TAO_PHONG_TMPL, scale, 0.62, 0.48, 0.90, 0.74, alt_sc)
     if sc_tp >= 0.78:
         return {"action": "create_room", "x": gx + tp_cx, "y": gy + tp_cy}
 
     # 3. Đang ở màn 'BẠN CHƯA THAM GIA PHÒNG' (chờ 2.5s sau khi vừa bấm Tạo Phòng để server kịp mở phòng)
-    sc_tim, _, _, tim_cx, tim_cy = _match_qd_roi(full_gray, _QD_TIM_PHONG_TMPL, scale, 0.46, 0.49, 0.63, 0.65)
+    sc_tim, _, _, tim_cx, tim_cy = _match_qd_roi(full_gray, _QD_TIM_PHONG_TMPL, scale, 0.42, 0.46, 0.66, 0.70, alt_sc)
     if sc_tim >= 0.78 and since_tao_phong_sec >= 2.5:
         return {"action": "find_room", "x": gx + tim_cx, "y": gy + tim_cy}
 
-    # 4. Đứng ngoài máy thùng [E] MỞ QUEEN DANCE
-    sc_open, _, _, _, _ = _match_qd_roi(full_gray, _QD_OPEN_QD_TMPL, scale, 0.01, 0.40, 0.25, 0.62)
+    # 4. Đứng ngoài máy thùng [E] MỞ QUEEN DANCE (mở rộng ry2 lên 0.75 cho màn phụ 125%/150% DPI!)
+    sc_open, _, _, _, _ = _match_qd_roi(full_gray, _QD_OPEN_QD_TMPL, scale, 0.01, 0.36, 0.28, 0.75, alt_sc)
     if sc_open >= 0.75:
         return {"action": "press_e_arcade", "x": 0, "y": 0}
 
@@ -1222,6 +1243,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                 hwnd = vp["hwnd"]
                 gx, gy, gw, gh = vp["left"], vp["top"], vp["width"], vp["height"]
                 exp_sc = vp["ui_scale"]
+                mon_dpr = float(vp.get("dpr", 1.0) or 1.0)
 
                 if self.debug_request.is_set():
                     self.debug_request.clear()
@@ -1332,7 +1354,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                     # Nếu đang ở tab trống 'Bạn chưa tham gia phòng' (có nút xanh TÌM PHÒNG) -> bấm TÌM PHÒNG về danh sách phòng
                                     full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY)
                                     sc_tim, _, _, tim_cx, tim_cy = _match_qd_roi(
-                                        full_gray, _QD_TIM_PHONG_TMPL, exp_sc, 0.46, 0.49, 0.63, 0.65
+                                        full_gray, _QD_TIM_PHONG_TMPL, exp_sc, 0.42, 0.46, 0.66, 0.70, exp_sc * mon_dpr
                                     )
                                     if sc_tim >= 0.84:
                                         self.room_helper.on_dance_ended()
@@ -1353,6 +1375,7 @@ class AuditionTurnWorker(BaseTurnWorker):
                                 exp_sc,
                                 target_players=self.auto_room_players,
                                 since_tao_phong_sec=(now - last_tao_phong_at),
+                                mon_dpr=mon_dpr,
                             )
                             if act is None:
                                 next_room_action_at = now + 0.25
