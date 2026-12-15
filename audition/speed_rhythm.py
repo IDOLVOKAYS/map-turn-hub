@@ -770,6 +770,7 @@ class SpeedRhythmEngine:
         debug_request: Optional[threading.Event] = None,
         debug_dir: Path = APP_DIR,
         is_paused: Optional[Callable[[], bool]] = None,
+        get_viewport: Optional[Callable[[object], dict]] = None,
     ):
         self.cfg = settings
         self.stop_event = stop_event
@@ -778,6 +779,7 @@ class SpeedRhythmEngine:
         self.debug_request = debug_request or threading.Event()
         self.debug_dir = debug_dir
         self.is_paused = is_paused or (lambda: False)
+        self.get_viewport = get_viewport
 
         self.lock = threading.Lock()
         self.fit = LaserFit()
@@ -1026,10 +1028,15 @@ class SpeedRhythmEngine:
                 while not self.stop_event.is_set():
                     now = time.perf_counter()
                     if now >= next_viewport_check:
-                        hwnd = self.hwnd
-                        if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
-                            hwnd, _ = find_fivem_window()
-                        rect = get_game_rect(hwnd)
+                        if self.get_viewport is not None:
+                            vp_d = self.get_viewport(sct)
+                            hwnd = vp_d.get("hwnd")
+                            rect = (vp_d["left"], vp_d["top"], vp_d["width"], vp_d["height"])
+                        else:
+                            hwnd = self.hwnd
+                            if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                                hwnd, _ = find_fivem_window()
+                            rect = get_game_rect(hwnd)
                         current = (hwnd, *rect)
                         if viewport != current:
                             with self.lock:
